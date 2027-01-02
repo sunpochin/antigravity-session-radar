@@ -40,6 +40,7 @@ _EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--min-age-minutes",
         "--max-resume",
         "--max-workers",
         "--stagger-ms",
@@ -54,6 +55,7 @@ _EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
     }
 )
 _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("min_age_minutes", "--min-age-minutes", ("0", "0.0")),
     ("max_resume", "--max-resume", ("0",)),
     ("max_workers", "--max-workers", ("6",)),
     ("stagger_ms", "--stagger-ms", ("0.0", "0")),

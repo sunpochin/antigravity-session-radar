@@ -1096,11 +1096,11 @@ def _normalize_older_than_hours_argv(argv: Sequence[str], other_value_flags: Set
             idx += 2
             continue
         if (
-            tok == "--older-than-hours"
+            tok in {"--older-than-hours", "--min-age-minutes"}
             and (idx + 1) < total
             and argv[idx + 1].strip().lower() in {"-inf", "-infinity", "-nan"}
         ):
-            out.append(f"--older-than-hours={argv[idx + 1]}")
+            out.append(f"{tok}={argv[idx + 1]}")
             idx += 2
             continue
         out.append(tok)
@@ -2127,7 +2127,12 @@ def select_targets(
     items: List[SessionAuditItem],
     cid_filters: List[str],
     include_waiting: bool,
+    min_age_minutes: float = 0.0,
+    now_epoch: Optional[float] = None,
 ) -> List[SessionAuditItem]:
+    # 非有限值或秒數溢位不可繞過批次冷卻防護。
+    if not math.isfinite(min_age_minutes) or min_age_minutes < 0 or not math.isfinite(min_age_minutes * 60):
+        return []
     if cid_filters:
         prefixes = [c.strip().lower() for c in cid_filters if c.strip()]
         non_running = [it for it in items if it.category != "RUNNING"]
@@ -2157,6 +2162,13 @@ def select_targets(
             if it.category == "WAITING_USER"
             and getattr(it, "state_source", "") not in {"heuristic_fallback", "anchor_section5"}
         )
+    if min_age_minutes > 0:
+        # 未知時間無法確認冷卻期已過，批次續跑時保守略過，仍可用 --cid 明確指定。
+        now = time.time() if now_epoch is None else now_epoch
+        cutoff = now - min_age_minutes * 60
+        if not math.isfinite(now) or not math.isfinite(cutoff):
+            return []
+        selected_bulk = [it for it in selected_bulk if 0 < rs._safe_update_epoch(it) <= cutoff]
     return rs.order_resume_targets(selected_bulk)
 
 
@@ -2176,6 +2188,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--verify-child", default="", help="Internal background worker: child CID to verify before archiving source.")
     parser.add_argument("--project", action="append", default=[], help="Match a project name or workspace basename before --cid (case-insensitive, repeatable).")
     parser.add_argument("--cid", action="append", default=[], help="Target specific conversation ID or prefix (repeatable).")
+    parser.add_argument(
+        "--min-age-minutes", type=float, default=0.0,
+        help="Bulk resume only sessions at least this many minutes old. Positive values skip unknown timestamps; --cid and scan output are unaffected.",
+    )
     parser.add_argument("--include-waiting", action="store_true", help="Also resume WAITING_USER sessions during bulk --resume.")
     parser.add_argument("--include-done", action="store_true", help="Include DONE sessions in --scan output.")
     parser.add_argument("--prompt", default="", help="Custom continuation prompt.")
@@ -2212,9 +2228,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     norm_argv = rx.normalize_explain_argv(norm_argv)
     norm_argv = _normalize_older_than_hours_argv(
         norm_argv,
-        (set(rt._VALUE_TAKING_FLAGS) | {"--stats-days"}) - {"--older-than-hours"},
+        (set(rt._VALUE_TAKING_FLAGS) | {"--stats-days"}) - {"--older-than-hours", "--min-age-minutes"},
     )
     args = parser.parse_args(norm_argv)
+
+    if not math.isfinite(args.min_age_minutes) or args.min_age_minutes < 0 or not math.isfinite(args.min_age_minutes * 60):
+        err_detail = "--min-age-minutes must be finite, non-negative, and not overflow seconds."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
 
     if args.project:
         # 排除全域狀態快照與非掃描／續跑模式，避免子集覆寫全域基準或被靜默忽略
@@ -2614,7 +2638,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     try:
-        raw_targets = select_targets(items, args.cid, args.include_waiting)
+        raw_targets = select_targets(items, args.cid, args.include_waiting, args.min_age_minutes)
     except AmbiguousCidError as exc:
         err_payload = {
             "ok": False,
@@ -2785,7 +2809,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "skipped_reason": "WORKTREE_CHANGED",
                             "reason": "取得派發鎖後來源對話之 worktree 已變更，未持有新目錄鎖故已暫緩",
                         }
-                    if not select_targets(filter_projects([live_item], args.project), args.cid, args.include_waiting):
+                    if not select_targets(filter_projects([live_item], args.project), args.cid, args.include_waiting, args.min_age_minutes):
                         return {
                             "_skipped": True,
                             "cid": live_item.cid,
@@ -2794,7 +2818,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "workspace_path": live_item.workspace_path,
                             "category": live_item.category,
                             "skipped_reason": "STATE_CHANGED",
-                            "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件",
+                            "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件（含批次冷卻期）",
                         }
                     reval_budget_ok, reval_stalled = rcb.filter_stalled_loops(
                         [live_item],
