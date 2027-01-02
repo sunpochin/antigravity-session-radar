@@ -14,7 +14,8 @@ import os
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 
 import radar_guardrails as rg
@@ -50,8 +51,12 @@ def _run_readonly_cmd(cmd: List[str], *, timeout: float) -> Tuple[int, str]:
         return 1, ""
 
 
+def _fold_local_scope(path_key: str) -> str:
+    return path_key.lower() if sys.platform in ("darwin", "win32") else path_key
+
+
 def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
-    """正規化 Git remote URL（消除協定、內嵌憑證、預設埠、尾隨 .git 與大小寫差異），使獨立 clone 對齊同一倉庫範疇。"""
+    """正規化 Git remote URL（消除協定、內嵌憑證、預設埠、尾隨 .git 與大小寫差異），損壞 URL 回傳空字串以平順降級。"""
     raw = (raw_url or "").strip()
     if not raw or "\x00" in raw:
         return ""
@@ -60,12 +65,16 @@ def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
         rel_cand if (rel_cand and os.path.exists(rel_cand)) else ""
     )
     if local_cand:
-        key = rg.normalize_worktree_key(local_cand).rstrip("/")
-        return key[:-5] if key.endswith("/.git") else (key[:-4] if key.endswith(".git") else key)
+        try:
+            key = rg.normalize_worktree_key(local_cand).rstrip("/")
+        except ValueError:
+            return ""
+        trimmed = key[:-5] if key.endswith("/.git") else (key[:-4] if key.endswith(".git") else key)
+        return _fold_local_scope(trimmed)
     host, port, raw_path = "", "", ""
     if "://" in raw:
-        parsed = urllib.parse.urlsplit(raw)
         try:
+            parsed = urllib.parse.urlsplit(raw)
             port_val = parsed.port
         except ValueError:
             return ""
@@ -112,7 +121,7 @@ def _probe_git_worktree(workspace_path: str) -> Dict[str, Any]:
         rc_cd, common_dir = _run_readonly_cmd([*git_prefix, "rev-parse", "--git-common-dir"], timeout=1.5)
         if rc_cd == 0 and common_dir:
             common_path = common_dir if os.path.isabs(common_dir) else os.path.join(workspace_path, common_dir)
-            norm_common = rg.normalize_worktree_key(common_path)
+            norm_common = _fold_local_scope(rg.normalize_worktree_key(common_path))
             if norm_common:
                 info["_git_repo_scope"] = f"gitdir:{norm_common}"
 
@@ -358,30 +367,31 @@ def enrich_sessions(
         enriched_map[cid] = merged_info
         records.append((it, cid, merged_info, repo_scope))
 
-    # 僅在非 DONE 活躍葉節點間比對跨 worktree 目標 PR 與同倉庫非主幹分支碰撞，避免已完成歷史對話誤報假衝突
-    pr_groups: Dict[str, Set[str]] = {}
-    branch_groups: Dict[Tuple[str, str], Set[str]] = {}
+    # 僅在非 DONE 活躍葉節點間比對跨 worktree 目標 PR 與同倉庫非主幹分支碰撞；以小寫 CID 去重避免同對話大小寫變體自我碰撞
+    pr_groups: Dict[str, Dict[str, str]] = {}
+    branch_groups: Dict[Tuple[str, str], Dict[str, str]] = {}
     active_by_cid: Dict[str, List[Dict[str, Any]]] = {}
 
     for it, cid, info, repo_scope in records:
-        if not cid.strip() or str(getattr(it, "category", "")) == "DONE":
+        cid_low = cid.strip().lower()
+        if not cid_low or str(getattr(it, "category", "")) == "DONE":
             continue
-        active_by_cid.setdefault(cid, []).append(info)
+        active_by_cid.setdefault(cid_low, []).append(info)
         if info.get("target_pr"):
-            pr_groups.setdefault(str(info["target_pr"]), set()).add(cid)
+            pr_groups.setdefault(str(info["target_pr"]), {}).setdefault(cid_low, cid)
         branch = str(info.get("git_branch", "") or "").strip()
         if repo_scope and branch.lower() not in _NON_COLLIDING_BRANCHES:
-            branch_groups.setdefault((repo_scope, branch), set()).add(cid)
+            branch_groups.setdefault((repo_scope, branch), {}).setdefault(cid_low, cid)
 
     for flag_key, peers_key, groups in (
         ("pr_collision", "pr_collision_cids", pr_groups.values()),
         ("branch_collision", "branch_collision_cids", branch_groups.values()),
     ):
-        for group_cids in groups:
-            if len(group_cids) >= 2:
-                for cid in group_cids:
-                    peers = sorted(other for other in group_cids if other != cid)
-                    for info in active_by_cid.get(cid, ()):
+        for group_map in groups:
+            if len(group_map) >= 2:
+                for cid_low in group_map:
+                    peers = sorted(orig for k, orig in group_map.items() if k != cid_low)
+                    for info in active_by_cid.get(cid_low, ()):
                         info[flag_key] = True
                         info[peers_key] = peers
 

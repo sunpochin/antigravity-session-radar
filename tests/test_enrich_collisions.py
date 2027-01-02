@@ -351,6 +351,56 @@ class EnrichCrossWorktreeCollisionTests(unittest.TestCase):
         self.assertIn("PR_COLLISION#24:", svg)
         self.assertIn("BRANCH_COLLISION:", svg)
 
+    def test_malformed_ipv6_remote_fallback_case_folding_and_cid_dedup(self) -> None:
+        # 損壞的括號/IPv6 URL（https://[invalid/... 與 file://[invalid/...）不得拋出 ValueError，必須退回 --git-common-dir
+        self.assertEqual(re_enrich._normalize_remote_url("https://[invalid/org/repo.git"), "")
+        self.assertEqual(re_enrich._normalize_remote_url("file://[invalid/repo.git"), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(anc, exist_ok=True)
+
+            for idx, bad_remote in enumerate(("https://[invalid/org/repo.git", "file://[invalid/repo.git")):
+                repo_bad = os.path.join(tmp, f"repo-bad-{idx}")
+                wt_bad = os.path.join(tmp, f"wt-bad-{idx}")
+                _init_synth_repo(repo_bad, branch="main", remote_url=bad_remote)
+                _git(repo_bad, "checkout", "-b", "feat/ipv6-fallback")
+                _git(repo_bad, "worktree", "add", "--force", wt_bad, "feat/ipv6-fallback")
+
+                b1 = _make_item(f"syn-bad-{idx}-a", category="RUNNING", workspace_path=repo_bad)
+                b2 = _make_item(f"syn-bad-{idx}-b", category="PAUSED_INTERRUPTED", workspace_path=wt_bad)
+                res_bad = re_enrich.enrich_sessions([b1, b2], anchor_root=anc)
+                self.assertTrue(res_bad[f"syn-bad-{idx}-a"]["branch_collision"])
+                self.assertEqual(res_bad[f"syn-bad-{idx}-a"]["branch_collision_cids"], [f"syn-bad-{idx}-b"])
+
+                # 同 CID 僅大小寫不同的重複紀錄不得與自身發生 PR 或分支假碰撞
+                dup_upper = _make_item(
+                    "Syn-Same-Cid",
+                    category="RUNNING",
+                    workspace_path=repo_bad,
+                    last_user_text="https://github.com/example/demo/pull/99",
+                )
+                dup_lower = _make_item(
+                    "syn-same-cid",
+                    category="PAUSED_INTERRUPTED",
+                    workspace_path=wt_bad,
+                    last_reply_tail="https://github.com/Example/Demo/pull/099",
+                )
+                res_self = re_enrich.enrich_sessions([dup_upper, dup_lower], anchor_root=anc)
+                self.assertNotIn("pr_collision", res_self["Syn-Same-Cid"])
+                self.assertNotIn("branch_collision", res_self["Syn-Same-Cid"])
+                self.assertNotIn("pr_collision", dup_upper.enrichment)
+                self.assertNotIn("branch_collision", dup_lower.enrichment)
+
+            # macOS / Windows 不區分大小寫檔案系統下，本機路徑範疇鍵必須折疊大小寫以對齊同一倉庫
+            with mock.patch.object(re_enrich.sys, "platform", "darwin"), mock.patch.object(
+                re_enrich.rg, "normalize_worktree_key", side_effect=lambda p: p
+            ):
+                self.assertEqual(
+                    re_enrich._normalize_remote_url("/Tmp/Synth/Origin.git"),
+                    re_enrich._normalize_remote_url("/tmp/synth/origin.git"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
