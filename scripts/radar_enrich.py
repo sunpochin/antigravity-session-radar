@@ -14,12 +14,14 @@ import os
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import urllib.parse
 
 import radar_guardrails as rg
 
 MAX_STATE_FILE_BYTES = 32 * 1024
 CONTEXT_CLIFF_TOKENS = 260000
+_NON_COLLIDING_BRANCHES = frozenset({"", "main", "master", "staging", "develop", "head", "detached", "(detached)"})
 
 _GITHUB_PR_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]*)/([A-Za-z0-9][A-Za-z0-9_.-]*)/pull/(\d+)"
@@ -48,6 +50,36 @@ def _run_readonly_cmd(cmd: List[str], *, timeout: float) -> Tuple[int, str]:
         return 1, ""
 
 
+def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
+    """正規化 Git remote URL（消除協定、內嵌憑證、預設埠、尾隨 .git 與大小寫差異），使獨立 clone 對齊同一倉庫範疇。"""
+    raw = (raw_url or "").strip()
+    if not raw or "\x00" in raw:
+        return ""
+    rel_cand = os.path.join(workspace_path, raw) if (workspace_path and "://" not in raw) else ""
+    local_cand = raw if (raw.lower().startswith("file://") or os.path.isabs(raw)) else (
+        rel_cand if (rel_cand and os.path.exists(rel_cand)) else ""
+    )
+    if local_cand:
+        key = rg.normalize_worktree_key(local_cand).rstrip("/")
+        return key[:-5] if key.endswith("/.git") else (key[:-4] if key.endswith(".git") else key)
+    host, port, raw_path = "", "", ""
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        try:
+            port_val = parsed.port
+        except ValueError:
+            return ""
+        host, raw_path = (parsed.hostname or "").lower(), urllib.parse.unquote(parsed.path or "")
+        port = f":{port_val}" if port_val and port_val not in (22, 80, 443) else ""
+    else:
+        m = re.match(r"^(?:[^@/\s:]+@)?([A-Za-z0-9.-]{2,}):(.+)$", raw)
+        if m:
+            host, raw_path = m.group(1).lower(), m.group(2)
+    path = re.sub(r"/+", "/", raw_path).strip("/")
+    path = path[:-4] if path.lower().endswith(".git") else path
+    return f"{host}{port}/{path.lower()}" if (host and path) else ""
+
+
 def _probe_git_worktree(workspace_path: str) -> Dict[str, Any]:
     """以 --no-optional-locks 唯讀探測 worktree 分支、HEAD、髒工作區與是否已合併至主分支。"""
     info: Dict[str, Any] = {}
@@ -70,6 +102,19 @@ def _probe_git_worktree(workspace_path: str) -> Dict[str, Any]:
         info["_git_head_full"] = head_full
     if rc_st == 0:
         info["git_dirty"] = bool(status_out)
+
+    # 先以正規化 origin URL 對齊跨目錄獨立 clone，無遠端時再以 --git-common-dir 對齊 git worktree 連結工作區
+    rc_rem, remote_url = _run_readonly_cmd([*git_prefix, "config", "--get", "remote.origin.url"], timeout=1.5)
+    norm_remote = _normalize_remote_url(remote_url, workspace_path) if rc_rem == 0 and remote_url else ""
+    if norm_remote:
+        info["_git_repo_scope"] = f"remote:{norm_remote}"
+    else:
+        rc_cd, common_dir = _run_readonly_cmd([*git_prefix, "rev-parse", "--git-common-dir"], timeout=1.5)
+        if rc_cd == 0 and common_dir:
+            common_path = common_dir if os.path.isabs(common_dir) else os.path.join(workspace_path, common_dir)
+            norm_common = rg.normalize_worktree_key(common_path)
+            if norm_common:
+                info["_git_repo_scope"] = f"gitdir:{norm_common}"
 
     # 僅在非主幹／整合分支時檢查是否已併入主線，且排除剛切出尚未提交任何新 commit（HEAD == base）的分支
     merged = False
@@ -194,15 +239,26 @@ def _find_reviewlatch_config(workspace_path: str) -> str:
     return ""
 
 
+def extract_target_pr(last_user_text: str, last_reply_tail: str = "") -> Optional[Tuple[str, str, str, int]]:
+    """擷取對話中最後出現的合法 GitHub PR URL，正規化為 (owner/repo#N, owner, repo, N) 供零子行程碰撞比對。"""
+    matches = list(_GITHUB_PR_RE.finditer(f"{last_user_text or ''}\n{last_reply_tail or ''}"))
+    if not matches:
+        return None
+    owner, repo, pr_num = matches[-1].group(1), matches[-1].group(2), matches[-1].group(3)
+    num = int(pr_num) if (pr_num.isascii() and len(pr_num) <= 12) else 0
+    return (f"{owner.lower()}/{repo.lower()}#{num}", owner, repo, num) if num > 0 else None
+
+
 def _probe_reviewlatch(
     last_reply_tail: str,
     last_user_text: str,
     workspace_path: str = "",
+    *,
+    target_pr_meta: Optional[Tuple[str, str, str, int]] = None,
 ) -> Dict[str, Any]:
     """Thin Adapter：若對話含 GitHub PR URL、具備 ReviewLatch 設定檔且本機裝有 reviewlatch CLI，唯讀查詢其合併就緒狀態。"""
-    combined = f"{last_user_text}\n{last_reply_tail}"
-    matches = list(_GITHUB_PR_RE.finditer(combined))
-    if not matches:
+    pr_meta = target_pr_meta if target_pr_meta is not None else extract_target_pr(last_user_text, last_reply_tail)
+    if pr_meta is None:
         return {}
 
     rl_bin = os.getenv("AGY_REVIEWLATCH_BIN", "").strip() or shutil.which("reviewlatch") or ""
@@ -213,10 +269,9 @@ def _probe_reviewlatch(
     if not cfg_path:
         return {}
 
-    last_match = matches[-1]
-    owner, repo, pr_num = last_match.group(1), last_match.group(2), last_match.group(3)
+    _, owner, repo, num = pr_meta
     rc, stdout = _run_readonly_cmd(
-        [rl_bin, "status", pr_num, "--repo", f"{owner}/{repo}", "--config", cfg_path, "--json"],
+        [rl_bin, "status", str(num), "--repo", f"{owner}/{repo}", "--config", cfg_path, "--json"],
         timeout=5.0,
     )
     # reviewlatch status 在 blocked 時回傳 exit code 1 且仍輸出 JSON，僅非 0/1 視為命令失敗。
@@ -242,7 +297,7 @@ def _probe_reviewlatch(
         return {}
 
     return {
-        "pr_number": int(pr_num),
+        "pr_number": num,
         "pr_ready": ready,
     }
 
@@ -254,12 +309,13 @@ def enrich_sessions(
     with_reviewlatch: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    對活躍葉節點執行選配唯讀跨層富化，整合 Git worktree 新鮮度、Compaction Guard 上下文懸崖與漂移偵測，
-    以及選配 ReviewLatch PR 狀態查詢；同時依正規化 worktree 路徑快取 git 呼叫以降低 I/O 成本。
+    對活躍葉節點執行選配唯讀跨層富化，整合 Git worktree 新鮮度、Compaction Guard 上下文懸崖與漂移偵測、
+    跨 worktree 同目標 PR／功能分支碰撞偵測，以及選配 ReviewLatch PR 狀態查詢；同時依正規化 worktree 路徑快取 git 呼叫。
     """
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     git_cache: Dict[str, Dict[str, Any]] = {}
     enriched_map: Dict[str, Dict[str, Any]] = {}
+    records: List[Tuple[Any, str, Dict[str, Any], str]] = []
 
     for it in items:
         cid = str(getattr(it, "cid", ""))
@@ -274,6 +330,7 @@ def enrich_sessions(
             git_info = {}
 
         git_head_full = str(git_info.pop("_git_head_full", "") or "")
+        git_repo_scope = str(git_info.pop("_git_repo_scope", "") or "")
         git_head_short = str(git_info.get("git_head", "") or "")
 
         cg_info = _probe_compaction_guard_state(
@@ -285,23 +342,53 @@ def enrich_sessions(
             str(git_info.get("git_branch", "") or ""),
         )
 
+        last_user = str(getattr(it, "last_user_text", "") or "")
+        last_reply = str(getattr(it, "last_reply_tail", "") or "")
+        pr_meta = extract_target_pr(last_user, last_reply)
+
         rl_info: Dict[str, Any] = {}
-        if with_reviewlatch:
-            rl_info = _probe_reviewlatch(
-                str(getattr(it, "last_reply_tail", "") or ""),
-                str(getattr(it, "last_user_text", "") or ""),
-                workspace_path=wt_key or ws,
-            )
+        if pr_meta is not None:
+            rl_info["target_pr"] = pr_meta[0]
+            if with_reviewlatch:
+                rl_info.update(_probe_reviewlatch(last_reply, last_user, wt_key or ws, target_pr_meta=pr_meta))
 
-        merged_info: Dict[str, Any] = {}
-        merged_info.update(git_info)
-        merged_info.update(cg_info)
-        merged_info.update(rl_info)
+        merged_info: Dict[str, Any] = {**git_info, **cg_info, **rl_info}
+        proj_id = str(getattr(it, "project_id", "") or "").strip()
+        repo_scope = git_repo_scope or (f"project:{proj_id}" if proj_id else "")
+        enriched_map[cid] = merged_info
+        records.append((it, cid, merged_info, repo_scope))
 
+    # 僅在非 DONE 活躍葉節點間比對跨 worktree 目標 PR 與同倉庫非主幹分支碰撞，避免已完成歷史對話誤報假衝突
+    pr_groups: Dict[str, Set[str]] = {}
+    branch_groups: Dict[Tuple[str, str], Set[str]] = {}
+    active_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+
+    for it, cid, info, repo_scope in records:
+        if not cid.strip() or str(getattr(it, "category", "")) == "DONE":
+            continue
+        active_by_cid.setdefault(cid, []).append(info)
+        if info.get("target_pr"):
+            pr_groups.setdefault(str(info["target_pr"]), set()).add(cid)
+        branch = str(info.get("git_branch", "") or "").strip()
+        if repo_scope and branch.lower() not in _NON_COLLIDING_BRANCHES:
+            branch_groups.setdefault((repo_scope, branch), set()).add(cid)
+
+    for flag_key, peers_key, groups in (
+        ("pr_collision", "pr_collision_cids", pr_groups.values()),
+        ("branch_collision", "branch_collision_cids", branch_groups.values()),
+    ):
+        for group_cids in groups:
+            if len(group_cids) >= 2:
+                for cid in group_cids:
+                    peers = sorted(other for other in group_cids if other != cid)
+                    for info in active_by_cid.get(cid, ()):
+                        info[flag_key] = True
+                        info[peers_key] = peers
+
+    for it, _, merged_info, _ in records:
         if hasattr(it, "enrichment") and isinstance(getattr(it, "enrichment"), dict):
             it.enrichment.clear()
             it.enrichment.update(merged_info)
-        enriched_map[cid] = merged_info
 
     return enriched_map
 
@@ -363,7 +450,16 @@ def render_fleet_svg(
     listed = int(stats.get("listed", len(items)))
     superseded = int(stats.get("superseded_skipped", 0))
     resumable_cnt = sum(counts.get(k, 0) for k in rg.DEFAULT_AUTO_RESUMABLE_STATES)
-    conflict_cnt = sum(1 for it in items if getattr(it, "worktree_conflicts", None))
+    conflict_cnt = sum(
+        1
+        for it in items
+        if getattr(it, "worktree_conflicts", None)
+        or (
+            getattr(it, "category", "") != "DONE"
+            and isinstance(getattr(it, "enrichment", None), dict)
+            and bool(it.enrichment.get("pr_collision") or it.enrichment.get("branch_collision"))
+        )
+    )
 
     parts: List[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 {svg_h}" width="960" height="{svg_h}" role="img" aria-label="Antigravity Session Radar Fleet Overview">',
@@ -447,6 +543,16 @@ def render_fleet_svg(
             badges: List[Tuple[str, str]] = [(f"gen#{depth}", "#334155")]
             if conflicts:
                 badges.append((f"CONFLICT:{conflicts[0][:8]}", "#9f1239"))
+            if enrich.get("pr_collision"):
+                pr_peers = list(enrich.get("pr_collision_cids") or [])
+                t_pr = str(enrich.get("target_pr") or "")
+                pr_tag = f"#{t_pr.rsplit('#', 1)[-1]}" if "#" in t_pr else ""
+                peer_sfx = f":{str(pr_peers[0])[:8]}" if pr_peers else ""
+                badges.append((f"PR_COLLISION{pr_tag}{peer_sfx}", "#9f1239"))
+            if enrich.get("branch_collision"):
+                br_peers = list(enrich.get("branch_collision_cids") or [])
+                peer_sfx = f":{str(br_peers[0])[:8]}" if br_peers else ""
+                badges.append((f"BRANCH_COLLISION{peer_sfx}", "#be123c"))
             if enrich.get("git_branch"):
                 dirty_mark = "*" if enrich.get("git_dirty") else ""
                 badges.append((f"{enrich['git_branch'][:16]}{dirty_mark}", "#1e3a8a"))
@@ -470,13 +576,14 @@ def render_fleet_svg(
 
             bx = 44
             by = cy + 54
-            for lbl, bg in badges:
-                bw = max(54, len(lbl) * 7 + 16)
+            for raw_lbl, bg in badges:
+                clean_lbl = _XML_ILLEGAL_CTRL_RE.sub("", str(raw_lbl))
+                bw = max(54, len(clean_lbl) * 7 + 16)
                 if bx + bw > 918:
                     break
                 parts.extend([
                     f'  <rect x="{bx}" y="{by}" width="{bw}" height="20" rx="4" fill="{bg}"/>',
-                    f'  <text x="{bx + 8}" y="{by + 14}" fill="#f1f5f9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">{_esc(lbl)}</text>',
+                    f'  <text x="{bx + 8}" y="{by + 14}" fill="#f1f5f9" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">{_esc(clean_lbl)}</text>',
                 ])
                 bx += bw + 8
 
