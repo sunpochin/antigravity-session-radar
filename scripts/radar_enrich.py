@@ -82,12 +82,13 @@ def _safe_worktree_key(path: str) -> str:
 
 
 def _canonical_local_repo_scope(local_path: str) -> str:
-    """統一本機 origin 與 --git-common-dir 倉庫識別鍵：僅摺疊工作樹內 /.git 元資料目錄，保留獨立裸倉（如 origin vs origin.git）區別。"""
-    key = _safe_worktree_key(local_path).rstrip("/")
+    """統一本機 origin 與 --git-common-dir 倉庫識別鍵：先折疊平台大小寫再摺疊工作樹內 /.git 或 \\.git 元資料目錄，保留獨立裸倉區別。"""
+    key = _safe_worktree_key(local_path).rstrip("/\\")
     if not key:
         return ""
-    trimmed = key[:-5] if key.endswith("/.git") else key
-    folded = _fold_local_scope(trimmed)
+    folded = _fold_local_scope(key)
+    if folded.endswith(("/.git", "\\.git")):
+        folded = folded[:-5]
     return f"local:{folded}" if folded else ""
 
 

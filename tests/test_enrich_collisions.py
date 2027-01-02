@@ -576,6 +576,32 @@ class EnrichCrossWorktreeCollisionTests(unittest.TestCase):
             self.assertTrue(res_mal_peer["syn-mal-sel"]["pr_collision"])
             self.assertEqual(res_mal_peer["syn-mal-sel"]["pr_collision_cids"], ["syn-mal-peer"])
 
+            # 驗證完整 CLI --scan --enrich --project --json（含 annotate_worktree_conflicts）面對損壞 file://[invalid/... 亦不崩潰
+            import contextlib
+            import io
+            import json as _json
+
+            cli_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"HOME": tmp}, clear=False), mock.patch.object(
+                rp, "audit_sessions", return_value=([it_valid_sel, it_mal_peer], {"listed": 2, "superseded_skipped": 0})
+            ), contextlib.redirect_stdout(cli_buf):
+                rc_cli = rp.main(["--scan", "--enrich", "--dry-run", "--project", "sel-proj", "--json"])
+            self.assertEqual(rc_cli, 0)
+            cli_payload = _json.loads(cli_buf.getvalue())
+            self.assertEqual(len(cli_payload["sessions"]), 1)
+            self.assertEqual(cli_payload["sessions"][0]["cid"], "syn-mal-sel")
+            self.assertTrue(cli_payload["sessions"][0]["enrichment"]["pr_collision"])
+            self.assertEqual(cli_payload["sessions"][0]["enrichment"]["pr_collision_cids"], ["syn-mal-peer"])
+
+        # 8. Windows 反斜線與大小寫變體（C:\repo\src\.GIT vs C:\repo\src）於 win32 下必須收斂為同一 local: 範疇鍵
+        with mock.patch.object(re_enrich.sys, "platform", "win32"), mock.patch.object(
+            re_enrich, "_safe_worktree_key", side_effect=lambda p: p
+        ):
+            self.assertEqual(
+                re_enrich._canonical_local_repo_scope(r"C:\Synth\Repo\.GIT\\"),
+                re_enrich._canonical_local_repo_scope(r"c:\synth\repo"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
