@@ -62,7 +62,10 @@ def _realpath_expanded(path: str) -> str:
     if not raw or "\x00" in raw:
         return ""
     if raw.lower().startswith("file://"):
-        parsed = urllib.parse.urlsplit(raw)
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            return ""
         if parsed.netloc.lower() not in ("", "localhost"):
             return ""
         raw = urllib.parse.unquote(parsed.path)

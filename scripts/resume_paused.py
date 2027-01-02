@@ -2490,6 +2490,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             items,
             anchor_root=os.path.expanduser("~/.antigravity-anchors"),
             with_reviewlatch=args.with_reviewlatch,
+            peer_items=all_items,
         )
 
     if args.export_svg:
