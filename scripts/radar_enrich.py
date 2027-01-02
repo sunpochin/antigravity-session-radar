@@ -73,6 +73,24 @@ def _fold_local_scope(path_key: str) -> str:
     return path_key.lower() if sys.platform in ("darwin", "win32") else path_key
 
 
+def _safe_worktree_key(path: str) -> str:
+    """安全正規化本機 worktree 路徑，遇到損壞的 file://[invalid/... URI 時回傳空字串而不中斷富化掃描。"""
+    try:
+        return rg.normalize_worktree_key(path)
+    except ValueError:
+        return ""
+
+
+def _canonical_local_repo_scope(local_path: str) -> str:
+    """統一本機 origin 與 --git-common-dir 倉庫識別鍵：僅摺疊工作樹內 /.git 元資料目錄，保留獨立裸倉（如 origin vs origin.git）區別。"""
+    key = _safe_worktree_key(local_path).rstrip("/")
+    if not key:
+        return ""
+    trimmed = key[:-5] if key.endswith("/.git") else key
+    folded = _fold_local_scope(trimmed)
+    return f"local:{folded}" if folded else ""
+
+
 def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
     """正規化 Git remote URL（依協定消除預設埠、移除內嵌憑證、保留本機裸倉 .git 區別與自建主機路徑大小寫），損壞 URL 回傳空字串。"""
     raw = (raw_url or "").strip()
@@ -83,13 +101,7 @@ def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
         rel_cand if (rel_cand and os.path.exists(rel_cand)) else ""
     )
     if local_cand:
-        try:
-            key = rg.normalize_worktree_key(local_cand).rstrip("/")
-        except ValueError:
-            return ""
-        # 僅摺疊工作樹內部的 /.git 元資料目錄（如 /repo/.git -> /repo），保留獨立裸倉（如 /repo.git 與 /repo）的目錄身分
-        trimmed = key[:-5] if key.endswith("/.git") else key
-        return _fold_local_scope(trimmed)
+        return _canonical_local_repo_scope(local_cand)
     host, port, raw_path = "", "", ""
     if "://" in raw:
         try:
@@ -137,18 +149,18 @@ def _probe_git_worktree(workspace_path: str) -> Dict[str, Any]:
     if rc_st == 0:
         info["git_dirty"] = bool(status_out)
 
-    # 先以正規化 origin URL 對齊跨目錄獨立 clone，無遠端時再以 --git-common-dir 對齊 git worktree 連結工作區
+    # 先以正規化 origin URL 對齊跨目錄獨立 clone，無遠端時再以 --git-common-dir 對齊本機來源倉與 git worktree 連結工作區
     rc_rem, remote_url = _run_readonly_cmd([*git_prefix, "config", "--get", "remote.origin.url"], timeout=1.5)
     norm_remote = _normalize_remote_url(remote_url, workspace_path) if rc_rem == 0 and remote_url else ""
     if norm_remote:
-        info["_git_repo_scope"] = f"remote:{norm_remote}"
+        info["_git_repo_scope"] = norm_remote if norm_remote.startswith("local:") else f"remote:{norm_remote}"
     else:
         rc_cd, common_dir = _run_readonly_cmd([*git_prefix, "rev-parse", "--git-common-dir"], timeout=1.5)
         if rc_cd == 0 and common_dir:
             common_path = common_dir if os.path.isabs(common_dir) else os.path.join(workspace_path, common_dir)
-            norm_common = _fold_local_scope(rg.normalize_worktree_key(common_path))
-            if norm_common:
-                info["_git_repo_scope"] = f"gitdir:{norm_common}"
+            local_scope = _canonical_local_repo_scope(common_path)
+            if local_scope:
+                info["_git_repo_scope"] = local_scope
 
     # 僅在非主幹／整合分支時檢查是否已併入主線，且排除剛切出尚未提交任何新 commit（HEAD == base）的分支
     merged = False
@@ -356,7 +368,7 @@ def enrich_sessions(
     for it in items:
         cid = str(getattr(it, "cid", ""))
         ws = str(getattr(it, "workspace_path", "") or "")
-        wt_key = rg.normalize_worktree_key(ws)
+        wt_key = _safe_worktree_key(ws)
 
         if wt_key:
             if wt_key not in git_cache:
@@ -405,7 +417,7 @@ def enrich_sessions(
                 continue
             seen_cids.add(peer_cid_low)
             peer_ws = str(getattr(peer, "workspace_path", "") or "")
-            peer_wt_key = rg.normalize_worktree_key(peer_ws)
+            peer_wt_key = _safe_worktree_key(peer_ws)
             if peer_wt_key:
                 if peer_wt_key not in git_cache:
                     git_cache[peer_wt_key] = _probe_git_worktree(peer_wt_key)

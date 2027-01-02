@@ -537,6 +537,45 @@ class EnrichCrossWorktreeCollisionTests(unittest.TestCase):
             self.assertTrue(res_filtered["syn-proj-alpha"]["branch_collision"])
             self.assertEqual(res_filtered["syn-proj-alpha"]["branch_collision_cids"], ["syn-proj-beta"])
 
+            # 6. 無 origin 的本機來源倉（--git-common-dir -> /src/.git）與其本機 clone（origin -> /src）停在同功能分支時須一致對齊
+            local_source = os.path.join(tmp, "local-no-origin-src")
+            _init_synth_repo(local_source, branch="main")
+            local_clone = os.path.join(tmp, "local-direct-clone")
+            _git(tmp, "clone", local_source, local_clone)
+            _git(local_source, "checkout", "-b", "feat/shared-local")
+            _git(local_clone, "checkout", "-b", "feat/shared-local")
+
+            it_src = _make_item("syn-local-src", category="RUNNING", project_id="p-src", workspace_path=local_source)
+            it_cln = _make_item("syn-local-cln", category="PAUSED_INTERRUPTED", project_id="p-cln", workspace_path=local_clone)
+            res_src_clone = re_enrich.enrich_sessions([it_src, it_cln], anchor_root=anc)
+            self.assertTrue(res_src_clone["syn-local-src"]["branch_collision"])
+            self.assertEqual(res_src_clone["syn-local-src"]["branch_collision_cids"], ["syn-local-cln"])
+            self.assertTrue(res_src_clone["syn-local-cln"]["branch_collision"])
+            self.assertEqual(res_src_clone["syn-local-cln"]["branch_collision_cids"], ["syn-local-src"])
+
+            # 7. 損壞的 workspace_path（如 file://[invalid/repo）無論出現在主清單或 peer_items，皆不得拋出 ValueError，且保留純文字 PR 碰撞
+            it_valid_sel = _make_item(
+                "syn-mal-sel",
+                category="PAUSED_UNSTARTED",
+                project_name="sel-proj",
+                workspace_path="file://[invalid/selected",
+                last_user_text="Review https://github.com/example/shared/pull/88",
+            )
+            it_mal_peer = _make_item(
+                "syn-mal-peer",
+                category="WAITING_USER",
+                project_name="other-proj",
+                workspace_path="file://[invalid/excluded-peer",
+                last_reply_tail="Editing https://github.com/Example/Shared/pull/088",
+            )
+            res_mal_peer = re_enrich.enrich_sessions(
+                [it_valid_sel],
+                anchor_root=anc,
+                peer_items=[it_valid_sel, it_mal_peer],
+            )
+            self.assertTrue(res_mal_peer["syn-mal-sel"]["pr_collision"])
+            self.assertEqual(res_mal_peer["syn-mal-sel"]["pr_collision_cids"], ["syn-mal-peer"])
+
 
 if __name__ == "__main__":
     unittest.main()
