@@ -4,7 +4,25 @@ name: CI
 on:
   push:
     branches: [main]
+    # 僅排除純文件與 docs，確保 skills/resume-paused/SKILL.md 變更仍會觸發 CI
+    paths-ignore:
+      - 'README.md'
+      - 'README.*.md'
+      - 'CONTRIBUTING.md'
+      - 'CHANGELOG.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'README.*.md'
+      - 'CONTRIBUTING.md'
+      - 'CHANGELOG.md'
+      - 'docs/**'
+
+# PR 重推時依 head_ref 取消過時檢查；main 改用 run_id 隔離群組，避免排隊中的主線執行互相取消
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

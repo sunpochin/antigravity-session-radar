@@ -56,17 +56,44 @@ _CG_STEP_LABELS = frozenset(
     }
 )
 MAX_CG_HEADER_LINE_CHARS = 8192
+# 先在 C 層跳過所有可印 ASCII 與標準空白（[\t\n\r -~]），僅針對控制碼或非 ASCII 區段查詢 unicodedata，避免 ~1.5 MiB 輸入在 Python 迴圈逐字查表逾時
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[^\t\n\r -~]+")
 
 
 class InvalidMaxRetriesError(ValueError):
     """--max-retries 非有限值、負數或非整數時拋出，供 CLI 統一轉為 exit code 2 (INVALID_ARGS)。"""
 
 
+_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "--archive-after-stop",
+        "--verify-child",
+        "--cid",
+        "--prompt",
+        "--model",
+        "--limit",
+        "--max-age-hours",
+        "--max-resume",
+        "--max-workers",
+        "--stagger-ms",
+        "--dispatch-cooldown-sec",
+        "--export-svg",
+        "--export-html",
+        "--watch",
+        "--max-iterations",
+        "--stats-days",
+        "--older-than-hours",
+        "--explain",
+    }
+)
+
+
 def normalize_max_retries_argv(argv: Optional[Sequence[str]], default_argv: Optional[Sequence[str]] = None) -> List[str]:
     """
     將 `--max-retries -inf` / `-nan` / `-1` 預先合併為 `--max-retries=<val>`。
     原因：Python argparse 預設會把 `-inf` 等非純數字負號參數誤判為未知短旗標並直接拋出 SystemExit，
-    預先綁定可確保所有負數與非有限值都能統一進入 INVALID_ARGS（含 --json 結構化錯誤）回傳 exit code 2。
+    預先綁定可確保所有負數與非有限值都能統一進入 INVALID_ARGS（含 --json 結構化錯誤）回傳 exit code 2；
+    同時略過其他帶值旗標，避免 `--explain --max-retries` 等查詢字串被誤改寫。
     """
     tokens = list(default_argv if argv is None else argv)
     out: List[str] = []
@@ -76,6 +103,14 @@ def normalize_max_retries_argv(argv: Optional[Sequence[str]], default_argv: Opti
         if tok == "--":
             out.extend(tokens[idx:])
             break
+        if tok in _OTHER_VALUE_FLAGS:
+            out.append(tok)
+            if idx + 1 < len(tokens):
+                out.append(tokens[idx + 1])
+                idx += 2
+                continue
+            idx += 1
+            continue
         if tok == "--max-retries" and idx + 1 < len(tokens):
             nxt = tokens[idx + 1]
             if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
@@ -292,15 +327,9 @@ def _read_bounded_regular_json(
             pass
 
 
-def _strip_invisible_chars(raw: str) -> str:
-    """移除零寬字元、BOM、Bidi 控制符與非空白控制字元，防止隱形字元破壞自動種子提示詞比對。"""
-    if not raw:
-        return ""
+def _clean_non_printable_match(match: re.Match[str]) -> str:
     out: List[str] = []
-    for ch in raw:
-        if ch in ("\n", "\r", "\t", " "):
-            out.append(ch)
-            continue
+    for ch in match.group(0):
         cat = unicodedata.category(ch)
         if cat in {"Cf", "Cc", "Cs"}:
             continue
@@ -309,6 +338,13 @@ def _strip_invisible_chars(raw: str) -> str:
             continue
         out.append(ch)
     return "".join(out)
+
+
+def _strip_invisible_chars(raw: str) -> str:
+    """移除零寬字元、BOM、Bidi 控制符與非空白控制字元，防止隱形字元破壞自動種子提示詞比對。"""
+    if not raw:
+        return ""
+    return _NON_PRINTABLE_ASCII_RE.sub(_clean_non_printable_match, raw)
 
 
 def _unwrap_user_request_raw(raw: str) -> str:

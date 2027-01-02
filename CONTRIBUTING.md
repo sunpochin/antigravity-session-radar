@@ -11,13 +11,15 @@ Thank you for helping keep multi-window agent sessions reliable and deterministi
    python3 scripts/demo.py
    python3 -m unittest discover -s tests -p "test_*.py" -v
    ```
-3. Read [TECHNICAL.md](TECHNICAL.md) and only the modules relevant to your change.
+3. Read [AGENTS.md](AGENTS.md) and [TECHNICAL.md](TECHNICAL.md), then only the modules relevant to your change.
 
 ## Core Architecture Rules (Must Keep)
 
+See [AGENTS.md](AGENTS.md) for the full constitution and mandatory **Anti-Bloat Guardrails**. Highlights:
+
 - **Zero external dependencies**: Production code (`scripts/resume_paused.py`, `scripts/auto_archive_hook.py`, `scripts/demo.py`) and tests must use the Python 3.9+ standard library only.
 - **SSRF-hardened loopback RPC**: Any call to `ConversationService` must pass `validate_loopback_url()` (`127.0.0.1` / `::1` only) and block HTTP redirects via `_NoRedirectHandler`. Never print or leak `ANTIGRAVITY_CSRF_TOKEN`.
-- **`O(1)` `< 1 ms` hook contract**: `scripts/auto_archive_hook.py` must return strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) without blocking conversation teardown.
+- **`O(1)` `< 1 ms` hook contract**: `scripts/auto_archive_hook.py` must return strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) without blocking conversation teardown or spawning workers/git on non-handoff turns.
 - **Synthetic test data only**: Never commit personal home paths, real workspace names, real conversation IDs, or real `.jsonl` transcripts. Use `tempfile.TemporaryDirectory()`, `example`, and synthetic fixtures (see [docs/CLASSIFIER_GOLDEN_CORPUS.md](docs/CLASSIFIER_GOLDEN_CORPUS.md) when adding classifier or lineage regression cases).
 - **Why-not-what comments**: Explain non-obvious design decisions, invariants, and edge-case traps with concise Traditional Chinese comments.
 
@@ -34,4 +36,5 @@ Thank you for helping keep multi-window agent sessions reliable and deterministi
 - [ ] Work on a feature branch off `main`.
 - [ ] Run `python3 scripts/demo.py` and `python3 -m unittest discover -s tests -p "test_*.py" -v` after your final edit.
 - [ ] Explain **why** in your PR description and include synthetic test coverage for any behavior change.
+- [ ] Confirm [AGENTS.md](AGENTS.md) anti-bloat guardrails (answer the 3-item checklist if touching Tier-3 hygiene, hooks, HTML, new CLI flags, or `> 300` net production LOC).
 - [ ] Disclose any AI assistance and confirm the PR is scoped to an agreed issue.

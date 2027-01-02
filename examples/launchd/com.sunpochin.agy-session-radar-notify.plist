@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 檔案用途：macOS launchd 定時唯讀掃描與系統通知範本（每 600 秒執行一次，絕不自動喚醒續跑，不含任何憑證或 token）。 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.sunpochin.agy-session-radar-notify</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>__HOME__/.gemini/config/plugins/agy-session-radar/scripts/radar_notify.py</string>
+    <string>--once</string>
+  </array>
+
+  <key>StartInterval</key>
+  <integer>600</integer>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>LowPriorityIO</key>
+  <true/>
+
+  <!-- 預設不落盤日誌；若需排錯可改為 __HOME__/Library/Logs/agy-session-radar-notify.log（腳本本身不輸出任何提示詞或標題）。 -->
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>

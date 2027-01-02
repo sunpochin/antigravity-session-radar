@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import errno
 import hashlib
 import json
@@ -13,6 +14,7 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -57,16 +59,19 @@ def _lock_key_for_cid(cid: str) -> str:
 def _realpath_expanded(path: str) -> str:
     """展開本機 file:// URI、~ 與 symlink 為原始實體路徑，不改寫 Unicode 正規化以免破壞 Linux 區分位元組的檔案系統查詢。"""
     raw = (path or "").strip()
-    if not raw:
+    if not raw or "\x00" in raw:
         return ""
     if raw.lower().startswith("file://"):
-        parsed = urllib.parse.urlsplit(raw)
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            return ""
         if parsed.netloc.lower() not in ("", "localhost"):
             return ""
         raw = urllib.parse.unquote(parsed.path)
         if re.match(r"^/[A-Za-z]:/", raw):
             raw = raw[1:]
-        if not raw:
+        if not raw or "\x00" in raw:
             return ""
     return os.path.realpath(os.path.expanduser(raw))
 
@@ -786,3 +791,385 @@ class ParentArchiveLock:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._cleanup()
+
+
+MAX_ANCHOR_GIT_REF_BYTES = 64 * 1024
+# 僅於單行去首尾空白後匹配且避免相鄰重疊空白量詞，防止大量連續空白行觸發跨行多項式回溯
+_ANCHOR_BASE_COMMIT_RE = re.compile(
+    r"^(?:[-+][ \t]*|\*[ \t]+)?\*{0,2}Base Commit\*{0,2}[ \t]*:[ \t]*`?([0-9a-fA-F]{7,40})`?",
+    re.IGNORECASE,
+)
+_ANCHOR_BRANCH_RE = re.compile(
+    r"^(?:[-+][ \t]*|\*[ \t]+)?\*{0,2}Branch\*{0,2}[ \t]*:[ \t]*`?([^\s`]+)`?",
+    re.IGNORECASE,
+)
+_DRIFT_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_DRIFT_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
+_DRIFT_DELTA_MAX_CHARS = 1800
+# 移除父行程（如 git hook）繼承的儲存庫定位覆寫變數，避免 git -C <worktree> 被重導向至其他倉庫
+_GIT_REPO_ENV_OVERRIDES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+
+
+def sanitized_git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """回傳移除 GIT_DIR / GIT_WORK_TREE 等倉庫重導向環境變數後的乾淨環境字典，確保 git 操作精準命中目標路徑。"""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_OVERRIDES}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra:
+        for k, v in extra.items():
+            if k not in _GIT_REPO_ENV_OVERRIDES:
+                env[k] = v
+    return env
+
+
+def _sanitize_drift_text(text: str, max_len: int) -> str:
+    clean = _DRIFT_CTRL_RE.sub(" ", text or "").strip()
+    if len(clean) > max_len:
+        return clean[: max(0, max_len - 1)] + "…"
+    return clean
+
+
+def read_anchor_git_ref(incoming_relay: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """優先讀取不可變 snapshot_path（退回 anchor_path）取得交接時的 Base Commit 與 Branch（O_NOFOLLOW + 64 KiB 上限）。"""
+    if not isinstance(incoming_relay, dict):
+        return "", ""
+    direct_commit = str(incoming_relay.get("base_commit") or incoming_relay.get("head_commit") or "").strip()
+    if direct_commit and not _DRIFT_HEX_SHA_RE.fullmatch(direct_commit):
+        direct_commit = ""
+    direct_branch = str(incoming_relay.get("branch") or incoming_relay.get("git_branch") or "").strip()
+    if direct_commit and direct_branch:
+        return direct_commit, direct_branch
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    # 必須先讀不可變的 snapshot_path，再退回可變動的 anchor_path，避免後續覆寫掩蓋原始交接狀態。
+    for key in ("snapshot_path", "anchor_path"):
+        fp = str(incoming_relay.get(key) or "")
+        if not fp:
+            continue
+        try:
+            fd = os.open(fp, flags)
+        except (OSError, ValueError):
+            # 捕捉含嵌合 NUL 位元組等畸形路徑的 ValueError，使其繼續退回下一個有效候選檔案而非拋出未處理例外
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > MAX_ANCHOR_GIT_REF_BYTES:
+                continue
+            chunks: List[bytes] = []
+            total = 0
+            limit = MAX_ANCHOR_GIT_REF_BYTES + 1
+            while total < limit:
+                part = os.read(fd, min(16384, limit - total))
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+            if total > MAX_ANCHOR_GIT_REF_BYTES:
+                continue
+            txt = b"".join(chunks).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        file_commit = ""
+        file_branch = ""
+        for raw_line in txt.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if not file_commit:
+                m_commit = _ANCHOR_BASE_COMMIT_RE.match(line)
+                if m_commit:
+                    file_commit = m_commit.group(1).strip()
+            if not file_branch:
+                m_branch = _ANCHOR_BRANCH_RE.match(line)
+                if m_branch:
+                    file_branch = m_branch.group(1).strip()
+            if file_commit and file_branch:
+                break
+        if file_commit or file_branch:
+            return direct_commit or file_commit, direct_branch or file_branch
+    return direct_commit, direct_branch
+
+
+@dataclass(frozen=True)
+class GitDriftReport:
+    checked: bool
+    ok: bool
+    hard_block: bool
+    reasons: Tuple[str, ...]
+    worktree_root: str = ""
+    live_branch: str = ""
+    live_head: str = ""
+    baseline_branch: str = ""
+    baseline_head: str = ""
+
+
+def _run_git_readonly(
+    worktree: str,
+    args: Sequence[str],
+    *,
+    timeout_sec: float = 2.0,
+) -> Tuple[int, bytes, bytes]:
+    env = sanitized_git_env()
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", worktree, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        timeout=timeout_sec,
+        check=False,
+    )
+    return proc.returncode, proc.stdout or b"", proc.stderr or b""
+
+
+def _nearest_existing_dir_mtime(wt_root: str, target_dir: str) -> Optional[float]:
+    """沿 worktree 範圍內向上尋找最近存在實體目錄的 lstat mtime；若逃逸邊界、遇 symlink/非目錄或讀取失敗則回傳 None 以 fail-closed。"""
+    wt_norm = os.path.normpath(wt_root)
+    cur = os.path.normpath(target_dir or wt_norm)
+    while True:
+        if cur != wt_norm and not cur.startswith(wt_norm + os.sep):
+            return None
+        try:
+            st = os.lstat(cur)
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+            return st.st_mtime
+        except FileNotFoundError:
+            if cur == wt_norm:
+                return None
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                return None
+            cur = parent
+        except OSError:
+            return None
+
+
+def evaluate_worktree_drift(
+    workspace_path: str,
+    *,
+    incoming_relay: Optional[Dict[str, Any]] = None,
+    pause_epoch: float = 0.0,
+    clock_skew_grace_sec: float = 2.0,
+    timeout_sec: float = 2.0,
+) -> GitDriftReport:
+    """
+    於 --resume 取得 WorktreeDispatchLock 後執行唯讀 Git 漂移檢查（預設 --scan 與 Stop Hook 絕不呼叫）：
+    - Mode A（有交接基線）：比對 Base Commit 與 Branch（含 detached HEAD），分支變更視為硬阻擋。
+    - Mode B（閃退或無基線）：比對 HEAD commit 時間與 status -z 項目 lstat mtime 是否晚於 pause_epoch。
+    """
+    resolved = _realpath_expanded(workspace_path)
+    if not resolved or not os.path.isdir(resolved):
+        return GitDriftReport(checked=False, ok=True, hard_block=False, reasons=())
+    wt_root = _resolve_git_worktree_root(resolved)
+    if not os.path.exists(os.path.join(wt_root, ".git")):
+        return GitDriftReport(checked=False, ok=True, hard_block=False, reasons=())
+
+    def _fail(reason: str, live_branch: str = "", live_head: str = "") -> GitDriftReport:
+        return GitDriftReport(
+            checked=True, ok=False, hard_block=True, reasons=(reason,),
+            worktree_root=wt_root, live_branch=live_branch, live_head=live_head,
+        )
+
+    def _run_text(args: Sequence[str]) -> Tuple[int, str]:
+        rc, out, _ = _run_git_readonly(wt_root, args, timeout_sec=timeout_sec)
+        return rc, out.decode("utf-8", errors="replace").strip()
+
+    try:
+        rc_wt, wt_txt = _run_text(["rev-parse", "--is-inside-work-tree"])
+        if rc_wt != 0 or wt_txt.lower() != "true":
+            return _fail("GIT_CHECK_FAILED:not_inside_work_tree")
+
+        rc_br, br_txt = _run_text(["rev-parse", "--abbrev-ref", "HEAD"])
+        if rc_br == 0:
+            live_branch = br_txt or "UNKNOWN"
+        else:
+            rc_sym, sym_txt = _run_text(["symbolic-ref", "--short", "HEAD"])
+            live_branch = (sym_txt or "UNKNOWN") if rc_sym == 0 else "UNKNOWN"
+
+        rc_hd, hd_txt = _run_text(["rev-parse", "HEAD"])
+        head_commit_epoch = 0
+        if rc_hd == 0:
+            live_head = hd_txt or "UNBORN_HEAD"
+            rc_ep, ep_str = _run_text(["log", "-1", "--format=%ct", "HEAD"])
+            if rc_ep == 0 and ep_str.isdigit():
+                head_commit_epoch = int(ep_str)
+        else:
+            live_head = "UNBORN_HEAD"
+
+        # 必須使用 -uall 展開未追蹤子目錄下的個別檔案，否則修改既有未追蹤目錄內的檔案不會更新外層目錄 mtime
+        rc_st, out_st, _ = _run_git_readonly(
+            wt_root, ["status", "--porcelain=v1", "-z", "-uall"], timeout_sec=timeout_sec
+        )
+        if rc_st != 0:
+            return _fail("GIT_CHECK_FAILED:git_status_failed", live_branch, live_head)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _fail(f"GIT_CHECK_FAILED:{type(exc).__name__}")
+
+    reasons: List[str] = []
+    hard_block = False
+
+    # Mode A：既有交接快照 Base Commit / Branch 基線比對
+    base_commit, base_branch = read_anchor_git_ref(incoming_relay)
+    if base_branch:
+        norm_base = "HEAD" if base_branch.lower() in {"head", "detached", "(detached)"} else base_branch
+        if live_branch != norm_base:
+            reasons.append(f"BRANCH_CHANGED:{_sanitize_drift_text(norm_base, 64)}->{_sanitize_drift_text(live_branch, 64)}")
+            hard_block = True
+    if base_commit:
+        base_low, live_low = base_commit.lower(), live_head.lower()
+        if live_head == "UNBORN_HEAD" or not (live_low.startswith(base_low) or base_low.startswith(live_low)):
+            reasons.append(f"HEAD_MOVED:{base_commit[:8]}->{live_head[:8]}")
+
+    # Mode B：暫停時間戳防呆（涵蓋無交接基線或閃退後的人類提交／編輯）
+    clean_pause = _finite_epoch(pause_epoch)
+    if clean_pause > 0:
+        grace = (
+            max(0.0, float(clock_skew_grace_sec))
+            if not isinstance(clock_skew_grace_sec, bool)
+            and isinstance(clock_skew_grace_sec, (int, float))
+            and math.isfinite(clock_skew_grace_sec)
+            else 2.0
+        )
+        cutoff = clean_pause + grace
+        if not any(r.startswith("HEAD_MOVED:") for r in reasons) and head_commit_epoch > cutoff:
+            reasons.append(f"COMMIT_AFTER_PAUSE:{live_head[:8]}")
+
+        git_index_mtime: Optional[float] = None
+        git_index_probed = False
+
+        def _get_git_index_mtime() -> Optional[float]:
+            nonlocal git_index_mtime, git_index_probed
+            if git_index_probed:
+                return git_index_mtime
+            git_index_probed = True
+            try:
+                rc_idx, idx_rel = _run_text(["rev-parse", "--git-path", "index"])
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if rc_idx != 0 or not idx_rel:
+                return None
+            idx_path = idx_rel if os.path.isabs(idx_rel) else os.path.join(wt_root, idx_rel)
+            try:
+                git_index_mtime = os.lstat(idx_path).st_mtime
+            except OSError:
+                git_index_mtime = None
+            return git_index_mtime
+
+        entries = out_st.split(b"\0")
+        idx = 0
+        while idx < len(entries):
+            entry = entries[idx]
+            idx += 1
+            if len(entry) <= 3:
+                continue
+            xy = entry[:2]
+            full_path = os.path.join(wt_root, os.fsdecode(entry[3:]))
+            # rename/copy 會多帶一個 NUL 分隔的舊路徑，且檔案內容 mtime 不會隨 rename 改變；必須一併檢查新舊父目錄 mtime 並在無法判定時 fail-closed
+            if b"R" in xy or b"C" in xy:
+                if idx >= len(entries) or not entries[idx]:
+                    reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                    break
+                old_full_path = os.path.join(wt_root, os.fsdecode(entries[idx]))
+                idx += 1
+                new_dir_mt = _nearest_existing_dir_mtime(wt_root, os.path.dirname(full_path))
+                old_dir_mt = _nearest_existing_dir_mtime(wt_root, os.path.dirname(old_full_path))
+                if new_dir_mt is None or new_dir_mt > cutoff or old_dir_mt is None or old_dir_mt > cutoff:
+                    reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                    break
+                if b"D" not in xy:
+                    try:
+                        if os.lstat(full_path).st_mtime > cutoff:
+                            reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                            break
+                    except OSError:
+                        reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                        break
+                continue
+            # 刪除狀態下目標檔案已不存在（或為 git rm --cached 僅自 index 移除），不可吞掉 OSError 當作無漂移，須以最近存在父目錄與 index mtime 保守判定
+            if b"D" in xy:
+                dir_mt = _nearest_existing_dir_mtime(wt_root, os.path.dirname(full_path))
+                if dir_mt is None or dir_mt > cutoff:
+                    reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                    break
+                if os.path.lexists(full_path):
+                    try:
+                        file_mt = os.lstat(full_path).st_mtime
+                    except OSError:
+                        reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                        break
+                    idx_mt = _get_git_index_mtime()
+                    if file_mt > cutoff or idx_mt is None or idx_mt > cutoff:
+                        reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                        break
+                continue
+            try:
+                if os.lstat(full_path).st_mtime > cutoff:
+                    reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                    break
+            except OSError:
+                reasons.append("WORKTREE_MUTATED_AFTER_PAUSE")
+                break
+
+    return GitDriftReport(
+        checked=True, ok=(not reasons), hard_block=hard_block, reasons=tuple(reasons),
+        worktree_root=wt_root, live_branch=live_branch, live_head=live_head,
+        baseline_branch=base_branch, baseline_head=base_commit,
+    )
+
+
+def build_drift_delta_prompt(report: GitDriftReport, *, timeout_sec: float = 2.0) -> str:
+    """為單點 --inject-git-delta 產生有界（<= 1800 字元）且移除控制字元的工作區變更提醒區塊。"""
+    sections = [
+        "[SYSTEM WORKTREE DRIFT NOTICE]\n\n"
+        "The repository changed while this session was paused. Re-verify assumptions before editing.\n\n"
+        f"Reasons: {', '.join(report.reasons)}"
+    ]
+
+    def _git_text(args: Sequence[str]) -> str:
+        rc, out, _ = _run_git_readonly(report.worktree_root, args, timeout_sec=timeout_sec)
+        return out.decode("utf-8", errors="replace").strip() if rc == 0 else ""
+
+    if report.worktree_root:
+        try:
+            has_base_hex = bool(report.baseline_head and _DRIFT_HEX_SHA_RE.fullmatch(report.baseline_head))
+            has_live_hex = bool(report.live_head and _DRIFT_HEX_SHA_RE.fullmatch(report.live_head))
+            if has_base_hex and has_live_hex and report.baseline_head.lower() != report.live_head.lower():
+                rev_range = f"{report.baseline_head}..{report.live_head}"
+                log_txt = _git_text(["log", "--oneline", "-n", "10", rev_range]) or _git_text(
+                    ["log", "--oneline", "-n", "5", "HEAD"]
+                )
+                if log_txt:
+                    sections.append("New commits:\n" + _sanitize_drift_text(log_txt, 500))
+                stat_txt = _git_text(["diff", "--stat", rev_range])
+                if stat_txt:
+                    sections.append("Commit diff stat:\n" + _sanitize_drift_text(stat_txt, 400))
+            elif has_live_hex and any(r.startswith("COMMIT_AFTER_PAUSE:") for r in report.reasons):
+                log_txt = _git_text(["log", "--oneline", "-n", "5", "HEAD"])
+                if log_txt:
+                    sections.append("Recent commits:\n" + _sanitize_drift_text(log_txt, 500))
+
+            st_txt = _git_text(["status", "--short", "-unormal"])
+            if st_txt:
+                sections.append("Current uncommitted status:\n" + _sanitize_drift_text(st_txt, 600))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    suffix = "\n\n---\n"
+    return _sanitize_drift_text("\n\n".join(sections), _DRIFT_DELTA_MAX_CHARS - len(suffix)) + suffix
+

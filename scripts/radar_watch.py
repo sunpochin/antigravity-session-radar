@@ -66,6 +66,10 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--max-retries",
         "--dispatch-cooldown-sec",
         "--export-svg",
+        "--export-html",
+        "--stats-days",
+        "--older-than-hours",
+        "--explain",
     }
 )
 
@@ -255,8 +259,13 @@ def _sanitize_nonneg_int(value: Any) -> int:
 def _sanitize_epoch(value: Any) -> float:
     if isinstance(value, bool):
         return 0.0
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-        return round(float(value), 3)
+    if isinstance(value, (int, float)):
+        try:
+            fval = float(value)
+        except OverflowError:
+            return 0.0
+        if math.isfinite(fval):
+            return round(fval, 3)
     return 0.0
 
 
@@ -968,7 +977,8 @@ def run_watch_loop(
                         )
                     else:
                         print(f"ERROR [{code}]: {detail}", file=err, flush=True)
-                    return 3
+                    # 對齊單次掃描：匯出檔案安全檢查失敗（EXPORT_HTML_FAILED）回傳 2，Loopback RPC 連線錯誤維持回傳 3
+                    return 2 if str(code) == "EXPORT_HTML_FAILED" else 3
                 raise
 
             tick_epoch = _sanitize_epoch(eff_now())

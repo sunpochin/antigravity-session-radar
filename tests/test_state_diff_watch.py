@@ -570,7 +570,8 @@ class StateDiffAndWatchTests(unittest.TestCase):
         )
 
     def test_oversized_snapshot_fails_closed_without_replacing_existing_baseline(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        # 縮小上限與合成筆數即可驗證相同 fail-closed 行為，避免每次序列化 9,000 筆拖慢測試套件
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rw, "MAX_SNAPSHOT_BYTES", 2048):
             # 1. 尚無任何快照與父目錄時，超大序列化快照須直接拋錯且不建立目錄或殘留檔案
             fresh_dir = os.path.join(tmp, "never-created-dir")
             fresh_state = os.path.join(fresh_dir, ".radar-state.json")
@@ -582,7 +583,7 @@ class StateDiffAndWatchTests(unittest.TestCase):
                     step_count=idx % 20,
                     update_epoch=1798280000.0 + idx,
                 )
-                for idx in range(9000)
+                for idx in range(20)
             ]
             with self.assertRaises(rw.SnapshotStateError):
                 rw.save_state_snapshot(oversized_items, state_file=fresh_state, now_epoch=100.0)

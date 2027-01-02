@@ -42,10 +42,28 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --watch 10 --max-iterations 3 --json
   ```
 
-Optional read-only cross-layer probe and SVG fleet card (opt-in so default `--scan` stays `< 200 ms`):
+To narrow a scan or resume, repeat `--project` for each project name or workspace
+basename (exact, case-insensitive). Keep the same filters when resuming.
+The audit counts cover all projects. Resume resolves `--cid` within the
+matching projects only. Archive, watch, `--since-last`, `--stats`, `--explain`,
+and `--tree` commands do not accept `--project`.
 
 ```bash
-python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg
+python3 "$RADAR_PY" --scan --project example --project tools
+python3 "$RADAR_PY" --resume --project example --project tools --dry-run
+```
+
+Optional read-only cross-layer probe, SVG fleet card, and offline interactive HTML fleet dashboard (opt-in so default `--scan` stays `< 200 ms`):
+
+```bash
+python3 "$RADAR_PY" --scan --enrich --with-reviewlatch --export-svg /tmp/fleet.svg --export-html /tmp/fleet.html
+```
+
+Optional read-only rule trace and multi-generation lineage DAG visualizer (supports `--json`; `--explain` fails closed with `AMBIGUOUS_CID` / exit code 2 if a prefix matches multiple sessions):
+
+```bash
+python3 "$RADAR_PY" --explain <cid-or-prefix>
+python3 "$RADAR_PY" --tree
 ```
 
 If a terminal sandbox blocks loopback HTTP (`SANDBOX_BLOCKED` / `SERVICE_OFFLINE`
@@ -93,7 +111,13 @@ The scanner automatically:
 - **Preview payloads without creating conversations**: add `--dry-run`.
 - **Priority ordering & burst throttling**: targets are ordered deterministically (`PAUSED_PENDING_RELAY` > `PAUSED_INTERRUPTED` > `PAUSED_UNSTARTED` > `WAITING_USER` > `BLOCKED_GATE`, tie-broken by `update_epoch` descending then `cid`). Use `--max-resume <int>` (default `0` = unlimited; excess reported in `skipped` with `skipped_reason="MAX_RESUME_CAP"`), `--max-workers <int>` (default `6`, clamped `1..16`), and `--stagger-ms <float>` (default `0.0`, range `0..300000`, monotonic launch pacing with `0` sleep during `--dry-run`) to avoid rate-limit or CPU bursts when 10+ sessions are paused.
 - **Retry budget & `STALLED_LOOP` circuit breaker**: `--resume` automatically skips paused leaves that have reached `--max-retries <int>` (default `3`; `0` disables; `< 0` or non-finite values fail with exit code `2` `INVALID_ARGS`) consecutive unprogressed auto-resumes (`PAUSED_*` ancestors with zero new human `USER_EXPLICIT` messages) with `skipped_reason="RETRY_BUDGET_EXCEEDED"`, and surfaces `retry_depth` / `STALLED_LOOP` in `--scan` and `--json`. After fixing the underlying environment or permission issue, override explicitly for a specific session via `--cid <id-prefix> --allow-stalled-loop` (optionally with `--prompt "..."`).
-- **Worktree collision & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`).
+- **Worktree collision, drift & stampede guardrails**: `--resume` automatically holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` targets (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`), guards live dispatches with OS file locks + cooldown (`--dispatch-cooldown-sec`, default `30`), and checks Git worktree drift post-lock (`DRIFTED_WORKTREE` via existing anchor `Base Commit`/`Branch` and post-pause commit/`mtime`, with zero `Stop`-hook or default `--scan` overhead). For a single drifted `--cid <id-prefix>`, use `--inject-git-delta` (soft drift: prepends a bounded `[SYSTEM WORKTREE DRIFT NOTICE]` after intent detection) or `--allow-drift` (explicit override including hard blocks such as `BRANCH_CHANGED` / `GIT_CHECK_FAILED`).
+- **Tier-2 EOF state contract (authoritative terminal marker)**:
+  When finishing a turn that requires human input or hits a safety/review gate,
+  append ONE machine-readable HTML comment as the very last non-empty line
+  (outside any code block):
+  `<!-- radar-state:{"v":1,"state":"WAITING_USER|BLOCKED_GATE","reason":"short_code","gate":null|"gate_name"} -->`
+  Bulk `--resume --include-waiting` fails closed and only allows explicit Tier-2 EOF-contract `WAITING_USER` sessions (never heuristic-only guesses).
 - **Archive all superseded `IDLE` parent conversations in bulk**:
   ```bash
   python3 "$RADAR_PY" --archive-superseded
@@ -101,6 +125,11 @@ The scanner automatically:
   *(Note: `--resume` and the `Stop` / `SessionStart` hook in `hooks.json`
   automatically archive replaced `IDLE` parent sessions once the successor
   conversation exists.)*
+- **Archive old completed `DONE` leaf conversations** (helps mitigate `--limit 80` radar blindness within a bounded window of `max(--limit, 200)` non-archived conversations per run—pass a larger `--limit` if older `DONE` leaves sit beyond it; fail-closed to `RUN_STATE_IDLE` `DONE` leaves older than `--older-than-hours`, default `24.0`, checking both RPC `updateTime` and transcript write/user timestamps; note that archival runs from a snapshot so a conversation reopened mid-flight may still be reversibly archived):
+  ```bash
+  python3 "$RADAR_PY" --archive-done --older-than-hours 24 --dry-run
+  python3 "$RADAR_PY" --archive-done --older-than-hours 24
+  ```
 - **Inspect privacy-safe local operational metrics (`--stats`)**:
   ```bash
   python3 "$RADAR_PY" --stats

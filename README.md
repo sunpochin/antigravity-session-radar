@@ -6,7 +6,7 @@
 
 **Sub-second deterministic discovery, safety-gated parallel resume, and `O(1)` auto-archiving for multi-window Antigravity sessions.**
 
-[繁體中文](README.zh-TW.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md) · [Contributing](CONTRIBUTING.md)
+[繁體中文](README.zh-TW.md) · [Constitution](AGENTS.md) · [Technical Architecture](TECHNICAL.md) · [Skill Specification](skills/resume-paused/SKILL.md) · [Contributing](CONTRIBUTING.md)
 
 When running parallel coding agents across multiple repositories and handoff chains in Google Antigravity, asking an LLM agent to *"find and resume all paused conversations"* natively degrades into an `O(N²)` multi-turn hunt across `ListConversations`, raw `.jsonl` transcripts, and handoff anchor directories.
 
@@ -51,18 +51,20 @@ Every non-superseded leaf conversation within `--max-age-hours` (default `72`) i
 | `PAUSED_UNSTARTED` | Created or handed off (`--mode idle`), never executed a planner step | **Yes** |
 | `PAUSED_INTERRUPTED` | Stopped mid-turn (tool result, error, or empty reply without final `PLANNER_RESPONSE:DONE`) | **Yes** |
 | `PAUSED_PENDING_RELAY` | Interrupted mid-transaction during context handoff | **Yes** |
-| `WAITING_USER` | Ended on an explicit user choice (`Option A / B`) or question | **Protected** (opt-in via `--include-waiting` or `--cid <prefix> --prompt "..."`) |
+| `WAITING_USER` | Ended on an explicit user choice (`Option A / B`) or question | **Protected** (bulk `--include-waiting` allows explicit Tier-2 EOF-contract `WAITING_USER` only; or target via `--cid <prefix> --prompt "..."`) |
 | `BLOCKED_GATE` | Stopped at a human/review/release safety gate (extensible via `AGY_SESSION_RADAR_EXTRA_GATE_REGEX`) | **Protected** (requires explicit human action; `--cid <prefix> --cross-vendor-review --prompt "..."` attaches the opt-in continuation hint — see [ReviewLatch](https://github.com/sunpochin/reviewlatch) as the SSOT for PR delivery & cross-vendor review gates) |
 | `RUNNING` / `DONE` | Currently executing or cleanly completed | Skipped |
 
 ## Security & Operational Guardrails
 
 - **SSRF-Hardened Loopback RPC**: `validate_loopback_url()` parses and verifies `ipaddress.ip_address(...).is_loopback` (`127.0.0.1` / `::1`) and blocks all HTTP redirects (`_NoRedirectHandler`), ensuring `ANTIGRAVITY_CSRF_TOKEN` can never leak to non-loopback endpoints.
-- **Worktree Collision Guard & Atomic Dispatch Locks (`radar_guardrails.py`)**: `--scan` flags `⚠️同目錄衝突` (`worktree_conflicts`) when active leaves or running subagents share a git worktree; `--resume` holds back `CONFLICT_RUNNING_WORKTREE` and `CONFLICT_SHARED_WORKTREE` collisions (`--cid <prefix>` resolves only `CONFLICT_SHARED_WORKTREE`; for `CONFLICT_RUNNING_WORKTREE`, wait for the running session or explicitly override with `--allow-worktree-collision`) and guards live dispatches with OS-level `SourceDispatchLock` & `WorktreeDispatchLock` (`--dispatch-cooldown-sec`, default `30`s).
+- **Tier-2 EOF State Contract (`parse_eof_state_contract()`) & Anti-Bloat Constitution ([AGENTS.md](AGENTS.md))**: After `PLANNER_RESPONSE:DONE` (and in idle Section 5), an optional trailing HTML comment (`<!-- radar-state:{"v":1,"state":"DONE|WAITING_USER|BLOCKED_GATE","reason":"short_code","gate":null|"gate_name"} -->`) outside code fences takes precedence over frozen Tier-3 natural-language heuristics. Bulk `--resume --include-waiting` fails closed on heuristic-only `WAITING_USER` sessions, and `AGENTS.md` freezes further Tier-3 regex/homoglyph expansion.
+- **Worktree Collision Guard, Pre-Resume Drift Guard & Atomic Dispatch Locks (`radar_guardrails.py`)**: `--scan` flags `⚠️同目錄衝突` (`worktree_conflicts`) when active leaves or running subagents share a git worktree (still zero subprocesses on default `--scan`); `--resume` holds back `CONFLICT_RUNNING_WORKTREE` / `CONFLICT_SHARED_WORKTREE`, guards live dispatches with OS-level `SourceDispatchLock` & `WorktreeDispatchLock` (`--dispatch-cooldown-sec`, default `30`s), and runs a read-only post-lock Git drift check (`DRIFTED_WORKTREE` via existing anchor `Base Commit`/`Branch` and post-pause commit/`mtime`, overridable only for a single explicit `--cid <prefix>` via `--inject-git-delta` or `--allow-drift`).
 - **Deterministic Priority Ordering & Launch Throttling (`radar_scheduler.py`)**: `--resume` orders targets deterministically (`PAUSED_PENDING_RELAY` > `PAUSED_INTERRUPTED` > `PAUSED_UNSTARTED` > `WAITING_USER` > `BLOCKED_GATE`, tie-broken by `update_epoch` descending then `cid`), supports batch capping via `--max-resume <int>` (`0` = unlimited; excess reported in `skipped` as `MAX_RESUME_CAP`), bounds worker concurrency via `--max-workers <int>` (default `6`, clamped `1..16`), and paces worker submissions monotonically via `--stagger-ms <float>` (`0..300000`, `0` sleep during `--dry-run`).
 - **Resume Retry Budget & `STALLED_LOOP` Circuit Breaker (`radar_circuit_breaker.py`)**: Walks `.relays`, `.bindings`, and `resumed-from:<cid>` ancestor edges to count consecutive unprogressed auto-resumes (`PAUSED_*` generations with zero new human `USER_EXPLICIT` messages). Surfaces `retry_depth` and `STALLED_LOOP` in `--scan` / `--json`, protects bulk `--resume` by skipping with `skipped_reason="RETRY_BUDGET_EXCEEDED"` once retries reach `--max-retries <int>` (default `3`; `0` disables), and allows explicit single-target recovery via `--cid <prefix> --allow-stalled-loop`.
-- **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md)).
+- **Adversarially Hardened Classifier (270 Adversarial Cases, 0% Leakage)**: Tested across 3 waves of Red-Blue co-evolution covering fence/code spoofing, gate push-down, bilingual negation/interrogative traps, Section-5 idle anchors, and Unicode/homoglyph perturbations (see [Adversarial Benchmark](docs/ADVERSARIAL_CLASSIFIER_BENCHMARK.md); frozen against further Tier-3 expansion per [AGENTS.md](AGENTS.md)).
 - **Lineage Deduplication**: Collapses superseded ancestor sessions via both `Compaction Guard` (`.relays` / `.bindings`, when installed) and native `resumed-from:<cid>` / `lineage:<id>` tags—while preserving any parent where the user sent a newer message after `max(relay.created_at, child.last_user_epoch)` or any branch still actively `RUNNING`.
+- **Read-Only Rule Trace & Lineage DAG Visualizer (`radar_explain.py`)**: `--explain <cid_or_prefix>` prints a redacted, step-by-step trace of the 6-state classifier and supersession/reactivation checks (failing closed on ambiguous prefixes via `AmbiguousCidError`), while `--tree` renders multi-generation handoff DAGs (`.relays`, `.bindings`, `resumed-from:`, `lineage:`) with explicit retention annotations for non-archived parents and active forks.
 - **`O(1)` `< 1 ms` Detached Auto-Archiver**: `auto_archive_hook.py` performs a single-file `stat` check on `Stop` and `SessionStart`, returning strict Antigravity protojson immediately (`{"decision":"stop"}` on `Stop`, `{}` on `SessionStart`) while a detached worker waits for the superseded parent to become `RUN_STATE_IDLE` and verifies child existence before setting `archived=true`.
 - **Zero-PII State Transition Diff & Read-Only Watch (`radar_watch.py`)**: `--since-last` diffs the live scan against an atomic `0o600` snapshot (`~/.antigravity-anchors/.radar-state.json`, overrideable via `AGY_SESSION_RADAR_STATE_FILE`) storing only `(cid, category, run_state, step_count, project_id, update_epoch)`—zero prompts, titles, or file paths on disk—and highlights `RUNNING -> BLOCKED_GATE`, `RUNNING -> WAITING_USER`, `RUNNING -> PAUSED_INTERRUPTED`, `RUNNING -> DONE`, `NEW`, and `DISAPPEARED_OR_ARCHIVED` transitions; `--watch <seconds>` (with optional `--max-iterations <int>`) streams read-only transition deltas or heartbeats in Markdown or line-delimited JSON (`--json`).
 - **Privacy-Safe Local Operational Telemetry (`radar_telemetry.py`, `--stats`)**: Records zero-PII numeric/enum operational counters in `0o600` `~/.antigravity-anchors/.radar-telemetry.jsonl` (bounded to `2,000` events / `512 KB`; overrideable via `AGY_SESSION_RADAR_TELEMETRY_FILE`, disabled on `--dry-run` or `AGY_SESSION_RADAR_NO_TELEMETRY=1`) and summarizes scan latency `p50`/`p95`, sessions recovered, parents archived, guardrail saves, and modeled discovery tokens avoided via `--stats` (`--stats-days 7` / `30`, `--json`).
@@ -97,6 +99,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --sc
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --since-last
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --watch 10 --json
 
+# 1d. Scan two projects and preview resuming just one
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --project example --project tools
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --project example --dry-run
+
 # 2. Preview parallel resume actions without spawning sessions
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --dry-run
 
@@ -119,9 +125,9 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
   --resume --cid deadbeef --allow-stalled-loop --prompt "Environment credentials restored; retry now."
 
-# 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG export
+# 6. Optional cross-layer telemetry (git freshness, Compaction Guard .state-v4, PR status) & fleet SVG / interactive HTML export
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py \
-  --scan --enrich --with-reviewlatch --export-svg /tmp/fleet-overview.svg
+  --scan --enrich --with-reviewlatch --export-svg /tmp/fleet-overview.svg --export-html /tmp/fleet-dashboard.html
 
 # 7. Bulk-archive historical superseded IDLE parent conversations
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --archive-superseded
@@ -129,7 +135,19 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --ar
 # 8. Summarize privacy-safe local operational metrics (default 7 days, or 30 days / JSON)
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --stats
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --stats --stats-days 30 --json
+
+# 9. Read-only rule trace for a single session & multi-generation lineage DAG tree (add --json for structured output)
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --explain d302a119
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --tree
 ```
+
+Repeat `--project` to match **any** listed project name or workspace basename
+(exact, case-insensitive). Sessions without a workspace can still match by name.
+The full audit resolves handoffs first. Its `listed`, `superseded` and JSON `stats`
+stay global, while leaf and category counts reflect the filter. On resume, `--cid`
+selects only within matching projects. Running sessions in other projects still
+protect shared worktrees. Archive, watch, snapshot diff (`--since-last`), stats,
+and diagnostic (`--explain` / `--tree`) commands do not accept `--project`.
 
 ## Companion Ecosystem (3-Layer Agent Reliability Suite)
 

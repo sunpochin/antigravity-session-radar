@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
+import json
 import os
 import re
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import unicodedata
 
 __all__ = [
@@ -25,6 +27,12 @@ __all__ = [
     "_URL_RE",
     "_CONFUSABLE_HOMOGLYPHS",
     "_BLANK_FILLERS_RE",
+    "_EOF_CONTRACT_MAX_BYTES",
+    "_EOF_CONTRACT_ALLOWED_STATES",
+    "_EOF_CONTRACT_ALLOWED_KEYS",
+    "_EOF_CONTRACT_RE",
+    "EofStateContract",
+    "parse_eof_state_contract",
     "_strip_invisible_unicode",
     "_strip_fenced_code",
     "_strip_indented_code_blocks",
@@ -107,6 +115,127 @@ _CONFUSABLE_HOMOGLYPHS = str.maketrans({
     "\u0578": "n", "\u0585": "o", "\u0251": "a", "\u0261": "g",
 })
 _BLANK_FILLERS_RE = re.compile(r"[\u3164\u2800\u115f\u1160\uffa0]")
+
+_EOF_CONTRACT_MAX_BYTES = 512
+_EOF_CONTRACT_ALLOWED_STATES = frozenset({"DONE", "WAITING_USER", "BLOCKED_GATE"})
+_EOF_CONTRACT_ALLOWED_KEYS = frozenset({"v", "state", "reason", "gate"})
+_EOF_CONTRACT_RE = re.compile(r"^ {0,3}<!--\s*radar-state:(\{.*\})\s*-->[ \t]*$")
+
+
+@dataclass(frozen=True)
+class EofStateContract:
+    state: str
+    reason: str = ""
+    gate: Optional[str] = None
+
+
+def parse_eof_state_contract(text: str) -> Optional[EofStateContract]:
+    """
+    僅從原始文本中位於所有 CommonMark 圍欄程式碼區塊之外的最後一行非空行解析 Tier-2 EOF 狀態契約。
+    原因：嚴格在未執行 NFKC 與隱形字元移除前追蹤圍欄狀態，並拒絕重複鍵、NaN/Inf、超長負載、
+    未知欄位與 bool 版號，杜絕程式碼範例偽裝或畸形標記覆蓋安全狀態。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate key: {k}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {token}")
+
+    def _has_disallowed_ctrl(val: str) -> bool:
+        return any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in val)
+
+    raw_norm = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    last_outside_line: Optional[str] = None
+
+    for raw_line in raw_norm.split("\n"):
+        if not in_fence:
+            m_open = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw_line)
+            if m_open:
+                marker = m_open.group(1)
+                rest = m_open.group(2)
+                if not (marker[0] == "`" and "`" in rest):
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+        else:
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", raw_line):
+                in_fence = False
+            continue
+
+        if raw_line.strip():
+            last_outside_line = raw_line
+
+    if in_fence or not last_outside_line:
+        return None
+
+    m = _EOF_CONTRACT_RE.match(last_outside_line)
+    if not m:
+        return None
+
+    raw_json = m.group(1)
+    # 外層 JSONL 可能將孤立 UTF-16 surrogate（如 \ud800）解碼進字串，直接 encode("utf-8") 會拋出 UnicodeEncodeError 中斷整批掃描
+    try:
+        raw_json_bytes = raw_json.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(raw_json_bytes) > _EOF_CONTRACT_MAX_BYTES:
+        return None
+
+    try:
+        payload = json.loads(
+            raw_json,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
+    except (ValueError, RecursionError):
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+    if not set(payload.keys()).issubset(_EOF_CONTRACT_ALLOWED_KEYS):
+        return None
+    v = payload.get("v")
+    if type(v) is not int or v != 1:
+        return None
+
+    state = payload.get("state")
+    if not isinstance(state, str) or state not in _EOF_CONTRACT_ALLOWED_STATES:
+        return None
+
+    clean_reason = ""
+    if "reason" in payload and payload["reason"] is not None:
+        raw_reason = payload["reason"]
+        if not isinstance(raw_reason, str) or _has_disallowed_ctrl(raw_reason):
+            return None
+        clean_reason = raw_reason.strip()
+        if len(clean_reason) > 64:
+            return None
+
+    clean_gate: Optional[str] = None
+    if state == "BLOCKED_GATE":
+        raw_gate = payload.get("gate")
+        if not isinstance(raw_gate, str) or _has_disallowed_ctrl(raw_gate):
+            return None
+        clean_gate = raw_gate.strip()
+        if not (1 <= len(clean_gate) <= 64):
+            return None
+    else:
+        if payload.get("gate") is not None:
+            return None
+
+    return EofStateContract(state=state, reason=clean_reason, gate=clean_gate)
 
 
 def _strip_invisible_unicode(text: str) -> str:
