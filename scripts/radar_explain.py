@@ -40,6 +40,7 @@ _EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--min-age-minutes",
         "--max-resume",
         "--max-workers",
         "--stagger-ms",
@@ -50,9 +51,11 @@ _EXPLAIN_OTHER_VALUE_FLAGS = frozenset(
         "--watch",
         "--max-iterations",
         "--stats-days",
+        "--older-than-hours",
     }
 )
 _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("min_age_minutes", "--min-age-minutes", ("0", "0.0")),
     ("max_resume", "--max-resume", ("0",)),
     ("max_workers", "--max-workers", ("6",)),
     ("stagger_ms", "--stagger-ms", ("0.0", "0")),
@@ -61,6 +64,7 @@ _EXPLAIN_DEFAULTED_FLAGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("dispatch_cooldown_sec", "--dispatch-cooldown-sec", ("30.0", "30")),
     ("export_svg", "--export-svg", ("",)),
     ("export_html", "--export-html", ("",)),
+    ("older_than_hours", "--older-than-hours", ("24.0", "24")),
 )
 _MAX_TREE_INDENT_DEPTH = 32
 
@@ -2700,6 +2704,7 @@ def run_diagnostic_cli(
         for attr, flag in (
             ("resume", "--resume"),
             ("archive_superseded", "--archive-superseded"),
+            ("archive_done", "--archive-done"),
             ("archive_after_stop", "--archive-after-stop"),
             ("verify_child", "--verify-child"),
             ("no_archive_source", "--no-archive-source"),

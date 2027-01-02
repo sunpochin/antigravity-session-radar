@@ -612,6 +612,7 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--min-age-minutes",
         "--max-resume",
         "--max-workers",
         "--stagger-ms",
@@ -621,6 +622,7 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--export-html",
         "--watch",
         "--max-iterations",
+        "--older-than-hours",
         "--explain",
     }
 )

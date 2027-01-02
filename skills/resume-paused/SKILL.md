@@ -42,6 +42,17 @@ python3 "$RADAR_PY" --scan
   python3 "$RADAR_PY" --watch 10 --max-iterations 3 --json
   ```
 
+To narrow a scan or resume, repeat `--project` for each project name or workspace
+basename (exact, case-insensitive). Keep the same filters when resuming.
+The audit counts cover all projects. Resume resolves `--cid` within the
+matching projects only. Archive, watch, `--since-last`, `--stats`, `--explain`,
+and `--tree` commands do not accept `--project`.
+
+```bash
+python3 "$RADAR_PY" --scan --project example --project tools
+python3 "$RADAR_PY" --resume --project example --project tools --dry-run
+```
+
 Optional read-only cross-layer probe, SVG fleet card, and offline interactive HTML fleet dashboard (opt-in so default `--scan` stays `< 200 ms`):
 
 ```bash
@@ -114,6 +125,11 @@ The scanner automatically:
   *(Note: `--resume` and the `Stop` / `SessionStart` hook in `hooks.json`
   automatically archive replaced `IDLE` parent sessions once the successor
   conversation exists.)*
+- **Archive old completed `DONE` leaf conversations** (helps mitigate `--limit 80` radar blindness within a bounded window of `max(--limit, 200)` non-archived conversations per run—pass a larger `--limit` if older `DONE` leaves sit beyond it; fail-closed to `RUN_STATE_IDLE` `DONE` leaves older than `--older-than-hours`, default `24.0`, checking both RPC `updateTime` and transcript write/user timestamps; note that archival runs from a snapshot so a conversation reopened mid-flight may still be reversibly archived):
+  ```bash
+  python3 "$RADAR_PY" --archive-done --older-than-hours 24 --dry-run
+  python3 "$RADAR_PY" --archive-done --older-than-hours 24
+  ```
 - **Inspect privacy-safe local operational metrics (`--stats`)**:
   ```bash
   python3 "$RADAR_PY" --stats

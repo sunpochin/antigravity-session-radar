@@ -151,6 +151,7 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             "_SEC5_COUNT_WORDS",
             "_SEC5_HEADING_RE",
             "extract_anchor_section5",
+            "classify_anchor_section5",
             "read_anchor_section5",
         }
 
@@ -549,6 +550,52 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             )
             self.assertEqual(hook_proc.returncode, 0, msg=hook_proc.stderr)
             self.assertEqual(json.loads(hook_proc.stdout), {"decision": "stop"})
+
+    def test_monkeypatch_inspect_transcript_intercepts_supersession_epoch(self) -> None:
+        """回歸 CodeRabbit：透過 resume_paused.inspect_transcript 打補丁須攔截 effective_supersession_epoch 內子對話讀取。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            brain = os.path.join(tmpdir, "brain")
+            anc = os.path.join(tmpdir, "anchors")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(os.path.join(anc, ".relays"), exist_ok=True)
+            with open(os.path.join(anc, ".relays", "relay-1.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "source_cid": "parent-cid",
+                        "spawned_cid": "child-cid",
+                        "created_at": 100.0,
+                        "operation_id": "op-1",
+                    },
+                    f,
+                )
+            child_summary = rp.TranscriptSummary(exists=True, step_count=2, planner_count=1, last_user_epoch=200.0)
+            parent_summary = rp.TranscriptSummary(exists=True, step_count=2, planner_count=1, last_user_epoch=150.0)
+
+            def _fake_inspect(_brain: str, cid: str) -> rp.TranscriptSummary:
+                return child_summary if cid == "child-cid" else parent_summary
+
+            convs = [
+                {
+                    "id": "parent-cid",
+                    "state": {"runState": "RUN_STATE_IDLE"},
+                    "annotations": {"title": "Parent"},
+                },
+                {
+                    "id": "child-cid",
+                    "state": {"runState": "RUN_STATE_IDLE"},
+                    "annotations": {"title": "Child"},
+                },
+            ]
+            with mock.patch.object(rp, "inspect_transcript", side_effect=_fake_inspect) as m_inspect:
+                candidates = rp.find_superseded_conversations(
+                    conversations=convs,
+                    brain_root=brain,
+                    anchor_root=anc,
+                    now_epoch=250.0,
+                )
+            called_cids = [call.args[1] for call in m_inspect.call_args_list]
+            self.assertIn("child-cid", called_cids)
+            self.assertEqual([c["cid"] for c in candidates], ["parent-cid"])
 
 
 if __name__ == "__main__":

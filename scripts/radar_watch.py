@@ -60,6 +60,7 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--min-age-minutes",
         "--max-resume",
         "--max-workers",
         "--stagger-ms",
@@ -68,6 +69,7 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--export-svg",
         "--export-html",
         "--stats-days",
+        "--older-than-hours",
         "--explain",
     }
 )
@@ -258,8 +260,13 @@ def _sanitize_nonneg_int(value: Any) -> int:
 def _sanitize_epoch(value: Any) -> float:
     if isinstance(value, bool):
         return 0.0
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-        return round(float(value), 3)
+    if isinstance(value, (int, float)):
+        try:
+            fval = float(value)
+        except OverflowError:
+            return 0.0
+        if math.isfinite(fval):
+            return round(fval, 3)
     return 0.0
 
 

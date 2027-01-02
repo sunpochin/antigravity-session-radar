@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import unittest
 from unittest import mock
 
@@ -823,6 +824,75 @@ class ResumePausedTests(unittest.TestCase):
             step_count=3,
         )
 
+    def _project_json(self, items, *args):
+        stats = {"listed": len(items) + 1, "superseded_skipped": 1}
+        output = io.StringIO()
+        with mock.patch.object(rp, "audit_sessions", return_value=(items, stats)):
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(rp.main(["--json", *args]), 0)
+        return json.loads(output.getvalue())
+
+    def test_project_scan_matches_names_or_basenames_and_keeps_audit_totals(self) -> None:
+        named = self._make_item("example-a", "PAUSED_UNSTARTED", project="Alpha Team")
+        folder = self._make_item("example-b", "PAUSED_INTERRUPTED", project="other")
+        folder.workspace_path = os.path.join("example", "Tools") + os.sep
+        other = self._make_item("example-c", "PAUSED_INTERRUPTED", project="Toolshed")
+        items = [named, folder, other]
+        self.assertEqual(len(self._project_json(items, "--scan")["sessions"]), 3)
+        self.assertEqual(self._project_json(items, "--scan", "--project", "missing")["sessions"], [])
+
+        scan = self._project_json(items, "--scan", "--mobile", "--project", "alpha team", "--project", "TOOLS")
+        self.assertEqual([s["cid"] for s in scan["sessions"]], [named.cid, folder.cid])
+        self.assertEqual(scan["stats"], {"listed": 4, "superseded_skipped": 1})
+        self.assertIn("--project='alpha team' --project=TOOLS", scan["mobile_brief"])
+
+    def test_project_resume_filters_before_cid_and_never_falls_back_to_all(self) -> None:
+        items = [
+            self._make_item("example-a", "PAUSED_UNSTARTED", project="Alpha"),
+            self._make_item("example-b", "PAUSED_INTERRUPTED", project="Beta"),
+        ]
+        args = ["--resume", "--dry-run", "--project", "alpha"]
+        result = self._project_json(items, *args, "--cid", "example-")
+        self.assertEqual([r["source_cid"] for r in result["resumed"]], ["example-a"])
+        self.assertEqual(self._project_json(items, *args, "--cid", "example-b")["resumed"], [])
+        result = self._project_json(items, "--resume", "--dry-run", "--project", "missing")
+        self.assertEqual(result["resumed"], [])
+
+    def test_project_filter_preserves_running_worktree_guard(self) -> None:
+        paused = self._make_item("example-a", "PAUSED_UNSTARTED", project="Alpha")
+        running = self._make_item("example-b", "RUNNING", project="Beta")
+        with tempfile.TemporaryDirectory() as tmp:
+            paused.workspace_path = running.workspace_path = tmp
+            result = self._project_json([paused, running], "--resume", "--dry-run", "--project", "Alpha")
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(result["skipped"][0]["skipped_reason"], "CONFLICT_RUNNING_WORKTREE")
+
+    def test_project_rejects_unsafe_or_unscoped_requests(self) -> None:
+        invalid_cases = (
+            ["--project", ""],
+            ["--project", "   "],
+            ["--project", "a\nb"],
+            ["--project", "a", "--archive-superseded"],
+            ["--project", "a", "--archive-after-stop", "cid-1"],
+            ["--project", "a", "--stats"],
+            ["--project", "a", "--since-last"],
+            ["--project", "a", "--watch", "5"],
+            ["--project", "a", "--explain", "cid-1"],
+            ["--project", "a", "--tree"],
+        )
+        for args in invalid_cases:
+            with self.subTest(args=args):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(rp.main(args), 2)
+                self.assertIn("INVALID_ARGS", err.getvalue())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(rp.main(["--json", *args]), 2)
+                payload = json.loads(out.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["error_code"], "INVALID_ARGS")
+
     def test_mobile_brief_buckets_priority_and_strict_15_line_cap(self) -> None:
         # 1. 空清單也須維持固定三欄與底部重整指令，且不超過 15 行
         empty_brief = rp.format_mobile_brief([], {"listed": 0, "superseded_skipped": 0}, 12.0)
@@ -1205,11 +1275,22 @@ class ResumePausedTests(unittest.TestCase):
         self.assertEqual(rp.select_targets([guessed, recent, explicit], [], True, 1, 1000), [explicit])
 
     def test_invalid_min_age_minutes(self) -> None:
-        for value in ("-1", "nan", "inf"):
-            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as caught:
-                    rp.main(["--resume", "--min-age-minutes", value])
-                self.assertEqual(caught.exception.code, 2)
+        for value in ("-1", "nan", "inf", "-inf", "-nan", "1e308"):
+            with self.subTest(value=value), mock.patch.object(rp, "audit_sessions") as audit:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(rp.main(["--resume", "--json", "--min-age-minutes", value]), 2)
+                self.assertEqual(json.loads(output.getvalue())["error_code"], "INVALID_ARGS")
+                audit.assert_not_called()
+
+    def test_bulk_cooldown_fails_closed_for_invalid_values(self) -> None:
+        items = [self._make_item("older", "PAUSED_INTERRUPTED", update_epoch=900)]
+        for minutes in (float("nan"), float("inf"), -1, 1e308):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(rp.select_targets(items, [], False, minutes, 1000), [])
+        for now in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(now=now):
+                self.assertEqual(rp.select_targets(items, [], False, 1, now), [])
 
     def test_cid_shell_quoting_injection_and_newline_defense(self) -> None:
         # 1. $(id)、x";id;# 與 --dry-run 必須被 --cid=shlex.quote 安全包覆且不會被 shell 展開或誤判旗標
@@ -1278,6 +1359,363 @@ class ResumePausedTests(unittest.TestCase):
         self.assertEqual(rp._sanitize_mobile_text("a" * 22 + "\\" + "bb", 24), "a" * 22 + "\\\\…")
         self.assertEqual(rp._sanitize_mobile_text("a" * 22 + "\\\\" + "b", 24), "a" * 22 + "\\\\…")
         self.assertEqual(rp._sanitize_mobile_text("a" * 23 + "\\" + "b", 24), "a" * 23 + "…")
+
+
+class StaleRunningAndArchiveDoneTests(unittest.TestCase):
+    """驗證 RUNNING 閒置卡死告警（#44）與歷史 DONE 葉節點安全歸檔（#43）。"""
+
+    def _write_transcript(
+        self,
+        brain_root: str,
+        cid: str,
+        events: list,
+        *,
+        # 維持 Optional 寫法以相容 Python 3.9，避免模組匯入時觸發 PEP 604 TypeError
+        mtime_epoch: Optional[float] = None,
+    ) -> str:
+        log_dir = os.path.join(brain_root, cid, ".system_generated", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        tf = os.path.join(log_dir, "transcript.jsonl")
+        with open(tf, "w", encoding="utf-8") as f:
+            for ev in events:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        if mtime_epoch is not None:
+            os.utime(tf, (mtime_epoch, mtime_epoch))
+        return tf
+
+    def _make_conv(self, cid: str, run_state: str, update_iso: str, title: str = "Task") -> dict:
+        return {
+            "id": cid,
+            "metadata": {"projectId": "proj-1", "createTime": update_iso},
+            "annotations": {"title": title, "archived": False},
+            "state": {"runState": run_state, "updateTime": update_iso},
+        }
+
+    def test_stale_running_warning_uses_existing_fstat_mtime_and_never_auto_resumes(self) -> None:
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(cfg, exist_ok=True)
+            os.makedirs(anc, exist_ok=True)
+
+            # 活躍中（5 分鐘前寫入）與疑似卡死（45 分鐘前寫入）
+            self._write_transcript(
+                brain,
+                "run-fresh-001",
+                [{"type": "PLANNER_RESPONSE", "status": "RUNNING", "content": "working"}],
+                mtime_epoch=now - 300.0,
+            )
+            self._write_transcript(
+                brain,
+                "run-stale-002",
+                [{"type": "PLANNER_RESPONSE", "status": "RUNNING", "content": "still running"}],
+                mtime_epoch=now - 2700.0,
+            )
+
+            fresh_ts = rp.inspect_transcript(brain, "run-fresh-001")
+            stale_ts = rp.inspect_transcript(brain, "run-stale-002")
+            self.assertAlmostEqual(fresh_ts.mtime_epoch, now - 300.0, delta=2.0)
+            self.assertAlmostEqual(stale_ts.mtime_epoch, now - 2700.0, delta=2.0)
+
+            iso_now = "2027-01-15T08:00:00Z"
+            convs = [
+                self._make_conv("run-fresh-001", "RUN_STATE_RUNNING", iso_now, "Fresh run"),
+                self._make_conv("run-stale-002", "RUN_STATE_RUNNING", iso_now, "Stuck run"),
+            ]
+            items, stats = rp.audit_sessions(
+                conversations=convs,
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                caller_cid="",
+                now_epoch=now,
+            )
+            by_id = {it.cid: it for it in items}
+            self.assertEqual(by_id["run-fresh-001"].category, "RUNNING")
+            self.assertFalse(by_id["run-fresh-001"].stale_running)
+            self.assertEqual(by_id["run-fresh-001"].running_idle_mins, 0)
+
+            self.assertEqual(by_id["run-stale-002"].category, "RUNNING")
+            self.assertTrue(by_id["run-stale-002"].stale_running)
+            self.assertEqual(by_id["run-stale-002"].running_idle_mins, 45)
+            self.assertIn("疑似卡死", by_id["run-stale-002"].reason)
+
+            # 絕不納入自動續跑目標
+            selected = rp.select_targets(items, [], include_waiting=True)
+            self.assertEqual(selected, [])
+
+            md = rp.format_markdown_report(items, stats, 12.0)
+            self.assertIn("**Stale Running**: 1", md)
+            self.assertIn("45m", md)
+
+    def test_parse_older_than_hours_rejects_invalid_values(self) -> None:
+        self.assertEqual(rp.parse_older_than_hours("0"), 0.0)
+        self.assertEqual(rp.parse_older_than_hours("24.5"), 24.5)
+        for bad in (True, False, "", "   ", "-1", "nan", "inf", "-inf", "1e308", "abc"):
+            with self.assertRaises(ValueError):
+                rp.parse_older_than_hours(bad)
+
+    def test_find_and_archive_done_sessions_is_strictly_fail_closed(self) -> None:
+        # 2027-01-15T08:00:00Z = 1800000000.0
+        now = 1_800_000_000.0
+        old_iso = "2027-01-12T08:00:00Z"     # 72h ago
+        recent_iso = "2027-01-15T06:00:00Z"  # 2h ago
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            os.makedirs(brain, exist_ok=True)
+            os.makedirs(cfg, exist_ok=True)
+            os.makedirs(anc, exist_ok=True)
+
+            done_ev = [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成交付，測試全部通過。"}]
+            wait_ev = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": '請選擇下一步。\n<!-- radar-state:{"v":1,"state":"WAITING_USER","reason":"choice","gate":null} -->',
+                }
+            ]
+            gate_ev = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": '等待人工核准。\n<!-- radar-state:{"v":1,"state":"BLOCKED_GATE","reason":"release","gate":"release_approval"} -->',
+                }
+            ]
+            interrupted_ev = [{"type": "TOOL_RESULT", "status": "DONE", "content": "ok"}]
+
+            old_mtime = now - (72 * 3600.0)
+            for cid in (
+                "done-old-001", "done-recent-002", "done-caller-003", "done-notime-004",
+                "wait-old-005", "gate-old-006", "paused-old-007", "running-old-008",
+                "bad-runstate-009", "bad-ann-010", "bad-state-011",
+            ):
+                ev = wait_ev if cid == "wait-old-005" else gate_ev if cid == "gate-old-006" else interrupted_ev if cid == "paused-old-007" else done_ev
+                self._write_transcript(brain, cid, ev, mtime_epoch=old_mtime)
+
+            bad_runstate_conv = self._make_conv("bad-runstate-009", "RUN_STATE_IDLE", old_iso, "Malformed runState")
+            bad_runstate_conv["state"]["runState"] = False
+            bad_ann_conv = self._make_conv("bad-ann-010", "RUN_STATE_IDLE", old_iso, "Malformed annotations")
+            bad_ann_conv["annotations"] = "not-a-dict"
+            bad_state_conv = self._make_conv("bad-state-011", "RUN_STATE_IDLE", old_iso, "Malformed state")
+            bad_state_conv["state"] = "not-a-dict"
+
+            convs = [
+                self._make_conv("done-old-001", "RUN_STATE_IDLE", old_iso, "Old done"),
+                self._make_conv("done-recent-002", "RUN_STATE_IDLE", recent_iso, "Recent done"),
+                self._make_conv("done-caller-003", "RUN_STATE_IDLE", old_iso, "Caller done"),
+                self._make_conv("done-notime-004", "RUN_STATE_IDLE", "", "Missing timestamp"),
+                self._make_conv("wait-old-005", "RUN_STATE_IDLE", old_iso, "Old waiting"),
+                self._make_conv("gate-old-006", "RUN_STATE_IDLE", old_iso, "Old gate"),
+                self._make_conv("paused-old-007", "RUN_STATE_IDLE", old_iso, "Old paused"),
+                self._make_conv("running-old-008", "RUN_STATE_RUNNING", old_iso, "Old running"),
+                bad_runstate_conv,
+                bad_ann_conv,
+                bad_state_conv,
+            ]
+            targets = rp.find_archivable_done_sessions(
+                older_than_hours=24.0,
+                caller_cid="done-caller-003",
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual([t["cid"] for t in targets], ["done-old-001"])
+
+            with mock.patch.object(rp, "call_conversation_rpc") as m_rpc:
+                dry_res = rp.archive_done_sessions(
+                    older_than_hours=24.0,
+                    dry_run=True,
+                    caller_cid="done-caller-003",
+                    brain_root=brain,
+                    config_root=cfg,
+                    anchor_root=anc,
+                    conversations=convs,
+                    now_epoch=now,
+                )
+                self.assertEqual(len(dry_res), 1)
+                self.assertTrue(dry_res[0]["ok"])
+                self.assertTrue(dry_res[0]["dry_run"])
+                m_rpc.assert_not_called()
+
+    def test_archive_done_cli_and_mutual_exclusion(self) -> None:
+        # 互斥模式必須以 exit code 2 fail-closed
+        for argv in (
+            ["--archive-done", "--resume", "--json"],
+            ["--archive-done", "--archive-superseded", "--json"],
+            ["--archive-done", "--stats", "--json"],
+            ["--archive-done", "--watch", "30", "--json"],
+            ["--archive-done", "--explain", "abcd1234", "--json"],
+            ["--archive-done", "--tree", "--json"],
+            ["--explain", "abcd1234", "--older-than-hours", "12", "--json"],
+            ["--archive-done", "--older-than-hours=-5", "--json"],
+            ["--archive-done", "--older-than-hours", "-inf", "--json"],
+            ["--archive-done", "--cid", "done-old-001", "--json"],
+            ["--archive-superseded", "--older-than-hours", "48", "--json"],
+            ["--resume", "--older-than-hours", "48", "--json"],
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rp.main(argv)
+            self.assertEqual(rc, 2, f"Expected exit code 2 for {argv}")
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload.get("error_code"), "INVALID_ARGS")
+
+        # 正常 --archive-done --dry-run --json 流程
+        fake_res = [{"cid": "done-old-001", "title": "Old done", "ok": True, "dry_run": True, "reason": "done"}]
+        with mock.patch.object(rp, "archive_done_sessions", return_value=fake_res) as m_arch:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rp.main(["--archive-done", "--older-than-hours", "48", "--dry-run", "--json"])
+            self.assertEqual(rc, 0)
+            m_arch.assert_called_once_with(older_than_hours=48.0, limit=200, dry_run=True)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["older_than_hours"], 48.0)
+            self.assertEqual(payload["count"], 1)
+
+        # 縮寫旗標不得繞過互斥診斷檢查而被靜默忽略
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                rp.main(["--tree", "--older-than=12"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--older-than=12", err_buf.getvalue())
+
+        # LoopbackRpcError 在 --json 模式下須輸出結構化 JSON 錯誤並保留 exit code 3
+        with mock.patch.object(
+            rp,
+            "archive_done_sessions",
+            side_effect=rp.LoopbackRpcError("RPC_FAILED", "loopback unavailable"),
+        ):
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc = rp.main(["--archive-done", "--json"])
+            self.assertEqual(rc, 3)
+            err_payload = json.loads(buf_json.getvalue())
+            self.assertFalse(err_payload["ok"])
+            self.assertEqual(err_payload["error_code"], "RPC_FAILED")
+            self.assertEqual(err_payload["detail"], "loopback unavailable")
+
+            buf_txt = io.StringIO()
+            with contextlib.redirect_stderr(buf_txt):
+                rc_txt = rp.main(["--archive-done"])
+            self.assertEqual(rc_txt, 3)
+            self.assertIn("ERROR [RPC_FAILED]: loopback unavailable", buf_txt.getvalue())
+
+        # 任一目標封存失敗須回傳 ok=False 與 exit code 1；空清單維持 ok=True 與 exit code 0
+        partial_fail = [
+            {"cid": "done-old-001", "title": "Old done", "ok": True, "reason": "done"},
+            {"cid": "done-old-002", "title": "Fail done", "ok": False, "error": "boom", "reason": "done"},
+        ]
+        with mock.patch.object(rp, "archive_done_sessions", return_value=partial_fail):
+            buf_fail = io.StringIO()
+            with contextlib.redirect_stdout(buf_fail):
+                rc_fail = rp.main(["--archive-done", "--json"])
+            self.assertEqual(rc_fail, 1)
+            fail_payload = json.loads(buf_fail.getvalue())
+            self.assertFalse(fail_payload["ok"])
+            self.assertEqual(fail_payload["count"], 2)
+
+        with mock.patch.object(rp, "archive_done_sessions", return_value=[]):
+            buf_empty = io.StringIO()
+            with contextlib.redirect_stdout(buf_empty):
+                rc_empty = rp.main(["--archive-done", "--json"])
+            self.assertEqual(rc_empty, 0)
+            self.assertTrue(json.loads(buf_empty.getvalue())["ok"])
+
+    def test_archive_done_protects_predecessors_lineages_subagents_and_timestamps(self) -> None:
+        now = 1_800_000_000.0
+        old_iso = "2027-01-12T08:00:00Z"     # 72h ago
+        recent_iso = "2027-01-15T06:00:00Z"  # 2h ago
+        done_ev = [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成交付，測試全部通過。"}]
+        interrupted_ev = [{"type": "TOOL_RESULT", "status": "DONE", "content": "ok"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = os.path.join(tmp, "brain")
+            cfg = os.path.join(tmp, "cfg")
+            anc = os.path.join(tmp, "anc")
+            for d in (brain, cfg, anc):
+                os.makedirs(d, exist_ok=True)
+
+            old_mtime = now - (72 * 3600.0)
+            # 1) 未封存前驅 A -> DONE tip B；若封存 B 會讓 A 復活為幽靈 PAUSED_INTERRUPTED
+            for cid in ("pred-a", "tip-b", "pred-arch", "tip-ok", "lin-1", "lin-2"):
+                self._write_transcript(brain, cid, interrupted_ev if cid in {"pred-a", "lin-1"} else done_ev, mtime_epoch=old_mtime)
+            # 2) 父節點 P 及其子代理（活躍中、近期、呼叫端、多跳活躍、已閒置完成）
+            for cid in ("p-run", "s-run", "p-rec", "s-rec", "p-call", "s-call", "p-deep", "s1-mid", "s2-run", "p-ok", "s-ok"):
+                self._write_transcript(brain, cid, done_ev, mtime_epoch=old_mtime)
+            # 3) 畸形 metadata、缺 state.updateTime、以及 transcript 有近期使用者訊息
+            self._write_transcript(brain, "bad-meta", done_ev, mtime_epoch=old_mtime)
+            self._write_transcript(brain, "no-upd", done_ev, mtime_epoch=old_mtime)
+            self._write_transcript(
+                brain,
+                "new-user",
+                [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": recent_iso, "content": "follow up"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成交付，測試全部通過。"},
+                ],
+                mtime_epoch=old_mtime,
+            )
+
+            tip_b = self._make_conv("tip-b", "RUN_STATE_IDLE", old_iso, "Tip B")
+            tip_b["metadata"]["tags"] = ["resumed-from:pred-a"]
+            pred_arch = self._make_conv("pred-arch", "RUN_STATE_IDLE", old_iso, "Archived Pred")
+            pred_arch["annotations"]["archived"] = True
+            tip_ok = self._make_conv("tip-ok", "RUN_STATE_IDLE", old_iso, "Tip OK")
+            tip_ok["metadata"]["tags"] = ["resumed-from:pred-arch"]
+            lin_1 = self._make_conv("lin-1", "RUN_STATE_IDLE", old_iso, "Lineage 1")
+            lin_1["metadata"]["tags"] = ["lineage:demo-lin"]
+            lin_2 = self._make_conv("lin-2", "RUN_STATE_IDLE", old_iso, "Lineage 2")
+            lin_2["metadata"]["tags"] = ["lineage:demo-lin"]
+
+            def _sub(cid: str, parent: str, state: str, upd: str) -> dict:
+                c = self._make_conv(cid, state, upd, cid)
+                c["metadata"]["parentConversationId"] = parent
+                return c
+
+            bad_meta = self._make_conv("bad-meta", "RUN_STATE_IDLE", old_iso, "Bad Meta")
+            bad_meta["metadata"] = "not-a-dict"
+            no_upd = self._make_conv("no-upd", "RUN_STATE_IDLE", old_iso, "No UpdateTime")
+            no_upd["state"].pop("updateTime", None)
+
+            convs = [
+                self._make_conv("pred-a", "RUN_STATE_IDLE", old_iso, "Pred A"),
+                tip_b,
+                pred_arch,
+                tip_ok,
+                lin_1,
+                lin_2,
+                self._make_conv("p-run", "RUN_STATE_IDLE", old_iso, "Parent running sub"),
+                _sub("s-run", "p-run", "RUN_STATE_RUNNING", old_iso),
+                self._make_conv("p-rec", "RUN_STATE_IDLE", old_iso, "Parent recent sub"),
+                _sub("s-rec", "p-rec", "RUN_STATE_IDLE", recent_iso),
+                self._make_conv("p-call", "RUN_STATE_IDLE", old_iso, "Parent caller sub"),
+                _sub("s-call", "p-call", "RUN_STATE_IDLE", old_iso),
+                self._make_conv("p-deep", "RUN_STATE_IDLE", old_iso, "Parent deep sub"),
+                _sub("s1-mid", "p-deep", "RUN_STATE_IDLE", old_iso),
+                _sub("s2-run", "s1-mid", "RUN_STATE_RUNNING", old_iso),
+                self._make_conv("p-ok", "RUN_STATE_IDLE", old_iso, "Parent idle old sub"),
+                _sub("s-ok", "p-ok", "RUN_STATE_IDLE", old_iso),
+                bad_meta,
+                no_upd,
+                self._make_conv("new-user", "RUN_STATE_IDLE", old_iso, "Lagging updateTime"),
+            ]
+            targets = rp.find_archivable_done_sessions(
+                older_than_hours=24.0,
+                caller_cid="s-call",
+                brain_root=brain,
+                config_root=cfg,
+                anchor_root=anc,
+                conversations=convs,
+                now_epoch=now,
+            )
+            self.assertEqual(sorted(t["cid"] for t in targets), ["p-ok", "tip-ok"])
 
 
 if __name__ == "__main__":

@@ -99,6 +99,10 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --sc
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --since-last
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --watch 10 --json
 
+# 1d. Scan two projects and preview resuming just one
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --scan --project example --project tools
+python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --project example --dry-run
+
 # 2. Preview parallel resume actions without spawning sessions
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --resume --dry-run
 
@@ -136,6 +140,14 @@ python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --st
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --explain d302a119
 python3 ~/.gemini/config/plugins/agy-session-radar/scripts/resume_paused.py --tree
 ```
+
+Repeat `--project` to match **any** listed project name or workspace basename
+(exact, case-insensitive). Sessions without a workspace can still match by name.
+The full audit resolves handoffs first. Its `listed`, `superseded` and JSON `stats`
+stay global, while leaf and category counts reflect the filter. On resume, `--cid`
+selects only within matching projects. Running sessions in other projects still
+protect shared worktrees. Archive, watch, snapshot diff (`--since-last`), stats,
+and diagnostic (`--explain` / `--tree`) commands do not accept `--project`.
 
 ## Companion Ecosystem (3-Layer Agent Reliability Suite)
 

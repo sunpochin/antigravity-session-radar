@@ -91,6 +91,9 @@ from radar_transcript import (  # noqa: E402
     _ANCHOR_TRUNCATED_SENTINEL,
     _SEC5_COUNT_WORDS,
     _SEC5_HEADING_RE,
+    _has_active_target,
+    classify_anchor_section5,
+    effective_supersession_epoch,
     extract_anchor_section5,
     extract_user_request_body,
     inspect_transcript,
@@ -109,6 +112,10 @@ AUTO_RESUMABLE_STATES = {
 MOBILE_BRIEF_MAX_LINES = 15
 DEFAULT_SCAN_LIMIT = 80
 DEFAULT_MAX_AGE_HOURS = 72.0
+# RUNNING 狀態下 transcript 超過此秒數無任何寫入時，僅於唯讀掃描標示疑似卡死（絕不自動終止或續跑）
+DEFAULT_STALE_RUNNING_SECONDS = 1800.0
+# --archive-done 預設只歸檔超過 24 小時的已完成 DONE 葉節點，避免誤收剛結束的對話
+DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS = 24.0
 _MOBILE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
 _MOBILE_SPACE_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f\x85\u2028\u2029]")
 _MOBILE_STATUS_TAGS = {
@@ -218,46 +225,6 @@ def archive_conversation(
     return {"ok": bool(ann.get("archived", True)), "cid": target, "archived": True, "dry_run": False}
 
 
-def effective_supersession_epoch(
-    brain_dir: str,
-    relay_ts: float,
-    child_cid: str = "",
-    *,
-    source_cid: str = "",
-    active_cids: Optional[Set[str]] = None,
-    transcript_cache: Optional[Dict[str, TranscriptSummary]] = None,
-    max_epoch: Optional[float] = None,
-) -> float:
-    """
-    計算父對話被子對話接棒的有效時間點：取交棒時間與子對話最新使用者發言時間的較大值。
-    原因：若使用者先在父對話補問一題、之後才點擊進入子對話繼續，Compaction Guard 重用冪等 relay
-    時不會改寫 created_at；納入子對話最新使用者發言時間可避免誤判為 REACTIVATED_BY_USER 而漏封存，
-    同時若使用者後來又回到父對話發言（時間更新），仍安全保留不封存。
-    若指定 max_epoch，任何嚴重偏未來的時間戳皆 fail-closed 不得用來壓制父對話。
-    """
-    raw_relay_ts = _finite_epoch(relay_ts)
-    if max_epoch is not None and raw_relay_ts > max_epoch:
-        return 0.0
-    eff = raw_relay_ts
-    dst = (child_cid or "").strip()
-    src = (source_cid or "").strip()
-    # 阻擋自指接棒與已封存／不存在於活躍清單的子對話，避免誤讀過期磁碟紀錄而錯誤壓制父對話。
-    if dst and dst != "tag-successor" and dst != src and (active_cids is None or dst in active_cids):
-        if transcript_cache is not None and dst in transcript_cache:
-            child_info = transcript_cache[dst]
-        else:
-            child_info = inspect_transcript(brain_dir, dst)
-            if transcript_cache is not None:
-                transcript_cache[dst] = child_info
-        child_epoch = _finite_epoch(child_info.last_user_epoch)
-        # 子對話若因時鐘偏差出現未來時間戳，僅忽略該偏差值而不覆蓋正常的 relay_ts。
-        if max_epoch is not None and child_epoch > max_epoch:
-            child_epoch = 0.0
-        if child_epoch > eff:
-            eff = child_epoch
-    return eff
-
-
 def archive_after_stop_worker(
     source_cid: str,
     verify_child_cid: str = "",
@@ -344,6 +311,7 @@ def archive_after_stop_worker(
         child,
         source_cid=src,
         max_epoch=max_epoch,
+        inspect_fn=inspect_transcript,
     )
     if eff_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
@@ -443,6 +411,8 @@ class SessionAuditItem:
     retry_depth: int = 0
     stalled_loop: bool = False
     state_source: str = ""
+    stale_running: bool = False
+    running_idle_mins: int = 0
 
 
 def _collect_tag_lineage_details(
@@ -568,51 +538,6 @@ def _build_supersession_edges(
     return edges
 
 
-def _has_active_target(
-    target_cid: str,
-    active_cids: Set[str],
-    edges: Dict[str, List[Tuple[float, str]]],
-    *,
-    source_cid: str = "",
-) -> bool:
-    """
-    確認目標子對話或其後代中至少存在一個仍在活躍（未封存／未刪除）的會話，同時保留多跳接力鏈保護。
-    若 source_cid 可被 target_cid 回達（形成循環），必須存在無法回達 source_cid 的活躍下游節點才可判定淘汰，避免純循環全滅。
-    """
-    seen: Set[str] = set()
-    stack = [target_cid]
-    while stack:
-        cur = stack.pop()
-        if not cur or cur in seen:
-            continue
-        seen.add(cur)
-        for _, nxt in edges.get(cur, ()):
-            if nxt not in seen:
-                stack.append(nxt)
-    active_reachable = [cid for cid in seen if cid in active_cids]
-    if not active_reachable:
-        return False
-    src = (source_cid or "").strip()
-    if src and src in seen:
-        rev: Dict[str, List[str]] = {}
-        for node in seen:
-            for _, nxt in edges.get(node, ()):
-                if nxt in seen:
-                    rev.setdefault(nxt, []).append(node)
-        can_reach_src: Set[str] = set()
-        r_stack = [src]
-        while r_stack:
-            node = r_stack.pop()
-            if node in can_reach_src:
-                continue
-            can_reach_src.add(node)
-            for prev in rev.get(node, ()):
-                if prev not in can_reach_src:
-                    r_stack.append(prev)
-        return any(cand not in can_reach_src for cand in active_reachable)
-    return True
-
-
 def _best_supersession_target(
     brain_dir: str,
     src_cid: str,
@@ -637,6 +562,7 @@ def _best_supersession_target(
             active_cids=active_cids,
             transcript_cache=transcript_cache,
             max_epoch=max_epoch,
+            inspect_fn=inspect_transcript,
         )
         if (eff, sup_ts, dst) > (best_eff, best_sup, best_dst):
             best_eff = eff
@@ -658,6 +584,9 @@ def classify_leaf_session(
     anchor_store: AnchorLineageStore,
     project_name: str,
     workspace_path: str,
+    *,
+    now_epoch: Optional[float] = None,
+    stale_running_sec: float = DEFAULT_STALE_RUNNING_SECONDS,
 ) -> SessionAuditItem:
     cid = str(conv.get("id") or "")
     meta = _as_dict(conv.get("metadata"))
@@ -685,6 +614,22 @@ def classify_leaf_session(
     tail_snippet = re.sub(r"\s+", " ", ts_info.last_content.strip())[-180:]
 
     if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
+        stale_running = False
+        running_idle_mins = 0
+        running_reason = "正在執行中"
+        if (
+            ts_info.exists
+            and ts_info.mtime_epoch > 0
+            and math.isfinite(ts_info.mtime_epoch)
+            and math.isfinite(stale_running_sec)
+            and stale_running_sec > 0
+        ):
+            ref_now = time.time() if now_epoch is None else now_epoch
+            idle_sec = ref_now - ts_info.mtime_epoch
+            if math.isfinite(idle_sec) and idle_sec >= stale_running_sec:
+                stale_running = True
+                running_idle_mins = int(idle_sec // 60)
+                running_reason = f"正在執行中 ⚠️疑似卡死 (transcript 閒置 {running_idle_mins}m)"
         return SessionAuditItem(
             cid=cid,
             title=title,
@@ -693,7 +638,7 @@ def classify_leaf_session(
             workspace_path=workspace_path,
             run_state=run_state,
             category="RUNNING",
-            reason="正在執行中",
+            reason=running_reason,
             update_epoch=update_epoch,
             step_count=ts_info.step_count,
             model=model,
@@ -702,6 +647,8 @@ def classify_leaf_session(
             last_user_text=ts_info.last_user_text,
             last_reply_tail=tail_snippet,
             state_source="structural",
+            stale_running=stale_running,
+            running_idle_mins=running_idle_mins,
         )
 
     # 1. Compaction Guard 交接寫到一半中斷的交易
@@ -736,89 +683,27 @@ def classify_leaf_session(
         incoming_relay and ts_info.planner_count == 0
     ) or (not ts_info.exists) or (ts_info.step_count > 0 and ts_info.planner_count == 0):
         sec5 = read_anchor_section5(incoming_relay)
-        if sec5:
-            sec5_contract = parse_eof_state_contract(sec5)
-            if sec5_contract is not None:
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category=sec5_contract.state,
-                    reason=_format_eof_contract_reason(sec5_contract, from_section5=True),
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="eof_contract",
-                )
-            sec5_non_fenced = _strip_fenced_code(sec5)
-            sec5_clean = _strip_fenced_and_inline_code(sec5)
-            sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
-            sec5_last_line = re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip()) if sec5_clean_lines else ""
-            if matches_gate_pattern(sec5_non_fenced):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="BLOCKED_GATE",
-                    reason="Idle 交接筆記標明需擁有者／審查閘門核准後才可執行",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="anchor_section5",
-                )
-            if _USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="WAITING_USER",
-                    reason="Idle 交接筆記列出多方案選項或待確認提問，待使用者拍板",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="anchor_section5",
-                )
-            sec5_for_neg = _IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
-            if _IDLE_COMPLETED_PATTERNS.search(sec5_clean) and not _IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="DONE",
-                    reason="Idle 交接筆記已標明任務 100% 完成無待辦",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="anchor_section5",
-                )
+        sec5_match = classify_anchor_section5(sec5)
+        if sec5_match is not None:
+            sec5_category, sec5_reason, sec5_source, sec5_tail = sec5_match
+            return SessionAuditItem(
+                cid=cid,
+                title=title,
+                project_id=project_id,
+                project_name=project_name,
+                workspace_path=workspace_path,
+                run_state=run_state,
+                category=sec5_category,
+                reason=sec5_reason,
+                update_epoch=update_epoch,
+                step_count=ts_info.step_count,
+                model=model,
+                incoming_relay=incoming_relay,
+                incoming_binding=incoming_binding,
+                last_user_text=ts_info.last_user_text,
+                last_reply_tail=sec5_tail,
+                state_source=sec5_source,
+            )
         return SessionAuditItem(
             cid=cid,
             title=title,
@@ -1098,6 +983,7 @@ def find_superseded_conversations(
                 active_cids=active_cids,
                 transcript_cache=transcript_cache,
                 max_epoch=max_epoch,
+                inspect_fn=inspect_transcript,
             )
             # 若 tip 時間戳被判定為未來偏差（tip_ts > 0 但 eff_tip_ts == 0），一律 fail-closed 不得封存兄弟節點；
             # 若使用者在終端葉節點之後又回到舊兄弟節點發言，同樣保留不封存。
@@ -1133,6 +1019,30 @@ def find_superseded_conversations(
     return candidates
 
 
+def _archive_targets_parallel(
+    targets: List[Dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> List[Dict[str, Any]]:
+    """共用平行封存派發器，供 --archive-superseded 與 --archive-done 單一來源複用。"""
+    if not targets:
+        return []
+    results: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        fut_map = {
+            pool.submit(archive_conversation, item["cid"], dry_run=dry_run): item
+            for item in targets
+        }
+        for fut in as_completed(fut_map):
+            item = fut_map[fut]
+            try:
+                res = fut.result()
+                results.append({**item, **res})
+            except Exception as exc:
+                results.append({**item, "ok": False, "error": str(exc)})
+    return results
+
+
 def archive_superseded_sessions(
     *,
     limit: int = 200,
@@ -1151,22 +1061,260 @@ def archive_superseded_sessions(
         conversations=conversations,
         now_epoch=now_epoch,
     )
-    if not targets:
+    return _archive_targets_parallel(targets, dry_run=dry_run)
+
+
+def parse_older_than_hours(raw: Any) -> float:
+    """嚴格驗證 --older-than-hours（必須為有限非負數，拒絕布林值與 NaN/Inf）。"""
+    if isinstance(raw, bool):
+        raise ValueError("--older-than-hours must be a finite number >= 0.")
+    raw_str = str(raw).strip()
+    if not raw_str:
+        raise ValueError("--older-than-hours must be a finite number >= 0.")
+    try:
+        val = float(raw_str)
+    except ValueError as exc:
+        raise ValueError(f"--older-than-hours must be a valid number (got {raw!r}).") from exc
+    if not math.isfinite(val) or val < 0.0 or not math.isfinite(val * 3600.0):
+        raise ValueError(f"--older-than-hours must be finite, >= 0, and not overflow seconds (got {raw!r}).")
+    return val
+
+
+def _normalize_older_than_hours_argv(argv: Sequence[str], other_value_flags: Set[str]) -> List[str]:
+    """將 `--older-than-hours -inf/-nan` 預先綁定為 `--older-than-hours=<val>`，避免 argparse 誤判為短旗標遺失 JSON 錯誤。"""
+    out: List[str] = []
+    idx = 0
+    total = len(argv)
+    while idx < total:
+        tok = argv[idx]
+        if tok == "--":
+            out.extend(argv[idx:])
+            break
+        if tok in other_value_flags and (idx + 1) < total:
+            out.append(tok)
+            out.append(argv[idx + 1])
+            idx += 2
+            continue
+        if (
+            tok in {"--older-than-hours", "--min-age-minutes"}
+            and (idx + 1) < total
+            and argv[idx + 1].strip().lower() in {"-inf", "-infinity", "-nan"}
+        ):
+            out.append(f"{tok}={argv[idx + 1]}")
+            idx += 2
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def find_archivable_done_sessions(
+    *,
+    older_than_hours: float = DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS,
+    limit: int = 200,
+    caller_cid: Optional[str] = None,
+    brain_root: Optional[str] = None,
+    config_root: Optional[str] = None,
+    anchor_root: Optional[str] = None,
+    conversations: Optional[List[Dict[str, Any]]] = None,
+    now_epoch: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    找出可安全封存的歷史 DONE 葉節點，防止大量已完成對話擠爆 --limit 80 視窗造成雷達失明。
+    嚴格 Fail-Closed：僅挑 RUN_STATE_IDLE 且分類為 DONE、具明確 updateTime 且早於 cutoff、
+    無未封存交棒前驅／同 lineage 兄弟／活躍子代理後代的葉節點。
+    """
+    eff_hours = parse_older_than_hours(older_than_hours)
+    now = time.time() if now_epoch is None else now_epoch
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
         return []
-    results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-        fut_map = {
-            pool.submit(archive_conversation, item["cid"], dry_run=dry_run): item
-            for item in targets
-        }
-        for fut in as_completed(fut_map):
-            item = fut_map[fut]
-            try:
-                res = fut.result()
-                results.append({**item, **res})
-            except Exception as exc:
-                results.append({**item, "ok": False, "error": str(exc)})
-    return results
+    cutoff_epoch = now - (eff_hours * 3600.0)
+    caller = (caller_cid if caller_cid is not None else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    brain_dir = os.path.expanduser(brain_root or "~/.gemini/antigravity/brain")
+    anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
+    convs = conversations if conversations is not None else list_recent_conversations(limit)
+
+    anchor_store = load_anchor_store(anc_dir)
+    _, _, tag_edges, _ = _collect_tag_lineage_details(convs, anchor_store)
+    supersession_edges = _build_supersession_edges(anchor_store, tag_edges)
+
+    # 將畸形 annotations 視為未封存，避免誤判前驅或子代理已安全離場
+    unarchived_cids: Set[str] = set()
+    parent_of: Dict[str, str] = {}
+    lineage_members: Dict[str, Set[str]] = {}
+    blocking_subagents: List[str] = []
+    confirmed_idle_cids: Set[str] = set()
+    for conv in convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = str(conv.get("id") or "").strip()
+        if not cid:
+            continue
+        # 記錄所有節點的 parent 連結（含已封存中繼節點），避免中繼 subagent 已封存時截斷後代保護鏈
+        meta = _optional_dict(conv.get("metadata"))
+        raw_parent = meta.get("parentConversationId") if meta is not None else None
+        parent_cid = raw_parent.strip() if isinstance(raw_parent, str) else ""
+        if parent_cid and parent_cid != cid:
+            parent_of[cid] = parent_cid
+        ann = _optional_dict(conv.get("annotations"))
+        if ann is not None and ann.get("archived"):
+            continue
+        unarchived_cids.add(cid)
+        state = _optional_dict(conv.get("state"))
+
+        # 收集同 lineage 的未封存成員（含 anchor 與 tags），防止封存 tip 讓舊兄弟復活成幽靈 PAUSED_*
+        inc = _as_dict(anchor_store.incoming_by_spawned.get(cid)) if anchor_store else {}
+        lineage_id = str(inc.get("lineage_id") or "").strip()
+        if not lineage_id:
+            tags = (
+                (_as_str_list(meta.get("tags")) if meta is not None else [])
+                + (_as_str_list(ann.get("tags")) if ann is not None else [])
+            )
+            for tag in tags:
+                if tag.startswith("lineage:"):
+                    lineage_id = tag.split(":", 1)[1].strip()
+                    if lineage_id:
+                        break
+        if lineage_id:
+            lineage_members.setdefault(lineage_id, set()).add(cid)
+
+        explicit_upd = _finite_epoch(parse_iso_epoch(state.get("updateTime"))) if state is not None else 0.0
+        run_state = _validated_run_state(state) if state is not None else None
+        is_confirmed_idle_old = (
+            meta is not None
+            and ann is not None
+            and state is not None
+            and run_state == "RUN_STATE_IDLE"
+            and explicit_upd > 0.0
+            and explicit_upd <= cutoff_epoch
+        )
+        # 子代理若仍執行中、剛更新、是呼叫端自身、欄位畸形或 transcript 剛寫入，須保護其所有父層免於被封存
+        sub_ts_recent = False
+        if parent_cid and is_confirmed_idle_old:
+            sub_ts = inspect_transcript(brain_dir, cid)
+            if sub_ts.exists and (
+                not math.isfinite(sub_ts.mtime_epoch)
+                or sub_ts.mtime_epoch <= 0.0
+                or sub_ts.mtime_epoch > cutoff_epoch
+                or sub_ts.last_user_epoch > cutoff_epoch
+            ):
+                sub_ts_recent = True
+        if parent_cid and (cid == caller or not is_confirmed_idle_old or sub_ts_recent):
+            blocking_subagents.append(cid)
+        # 必須先驗證原始 metadata/annotations/state/runState 與明確 updateTime（不退回 createTime），避免 audit_sessions 正規化後誤封存
+        if cid != caller and is_confirmed_idle_old:
+            confirmed_idle_cids.add(cid)
+
+    # 沿 parentConversationId 鏈向上剔除具活躍／近期／畸形子代理後代之父層（含環狀防護）
+    for sub_cid in blocking_subagents:
+        seen_parents: Set[str] = set()
+        cur_parent = parent_of.get(sub_cid, "")
+        while cur_parent and cur_parent not in seen_parents:
+            seen_parents.add(cur_parent)
+            confirmed_idle_cids.discard(cur_parent)
+            cur_parent = parent_of.get(cur_parent, "")
+
+    # 若存在交棒前驅邊（即使前驅已落在有限視窗外，寧可保守不封存以免誤復活）或同 lineage 兄弟，
+    # 先禁止封存終端 DONE 以免舊節點復活重複續跑；僅在明確看到前驅 annotations.archived==True 時視為已封存。
+    archived_cids = {
+        str(c.get("id") or "").strip()
+        for c in convs
+        if isinstance(c, dict)
+        and str(c.get("id") or "").strip()
+        and (_optional_dict(c.get("annotations")) or {}).get("archived")
+    }
+    protected_by_lineage: Set[str] = set()
+    for members in lineage_members.values():
+        if len(members) >= 2:
+            protected_by_lineage.update(members)
+    confirmed_idle_cids.difference_update(protected_by_lineage)
+
+    has_unarchived_predecessor: Set[str] = set()
+    for src, edges in supersession_edges.items():
+        if src in archived_cids:
+            continue
+        seen_dst: Set[str] = {src}
+        stack = [dst for _, dst in edges]
+        while stack:
+            dst = stack.pop()
+            if not dst or dst in seen_dst:
+                continue
+            seen_dst.add(dst)
+            has_unarchived_predecessor.add(dst)
+            for _, nxt in supersession_edges.get(dst, ()):
+                if nxt not in seen_dst:
+                    stack.append(nxt)
+    confirmed_idle_cids.difference_update(has_unarchived_predecessor)
+
+    if not confirmed_idle_cids:
+        return []
+
+    # 停用 max_age_hours 過濾並重用同一份 conversations，以掃描完整 limit 視窗且維持 active_cids 一致
+    items, _ = audit_sessions(
+        limit=limit,
+        max_age_hours=0.0,
+        caller_cid=caller,
+        brain_root=brain_root,
+        config_root=config_root,
+        anchor_root=anchor_root,
+        conversations=convs,
+        now_epoch=now,
+    )
+    targets: List[Dict[str, Any]] = []
+    for it in items:
+        if it.cid not in confirmed_idle_cids or it.category != "DONE" or it.run_state != "RUN_STATE_IDLE":
+            continue
+        if not math.isfinite(it.update_epoch) or it.update_epoch <= 0.0:
+            continue
+        if it.update_epoch > cutoff_epoch:
+            continue
+        # 若 transcript 讀取失敗、mtime 未知/非有限，或近期有新發言/寫入（含 assistant／tool 回覆），
+        # 即使 RPC updateTime 滯後亦必須 fail-closed 不得封存。
+        ts_info = inspect_transcript(brain_dir, it.cid)
+        if (
+            not ts_info.exists
+            or not math.isfinite(ts_info.mtime_epoch)
+            or ts_info.mtime_epoch <= 0.0
+            or ts_info.last_user_epoch > cutoff_epoch
+            or ts_info.mtime_epoch > cutoff_epoch
+        ):
+            continue
+        age_hours = max(0.0, (now - it.update_epoch) / 3600.0)
+        targets.append(
+            {
+                "cid": it.cid,
+                "title": it.title,
+                "project_name": it.project_name,
+                "age_hours": round(age_hours, 1),
+                "reason": f"已完成 DONE 葉節點 (閒置 {age_hours:.1f}h >= {eff_hours:g}h)",
+            }
+        )
+    return targets
+
+
+def archive_done_sessions(
+    *,
+    older_than_hours: float = DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS,
+    limit: int = 200,
+    dry_run: bool = False,
+    caller_cid: Optional[str] = None,
+    brain_root: Optional[str] = None,
+    config_root: Optional[str] = None,
+    anchor_root: Optional[str] = None,
+    conversations: Optional[List[Dict[str, Any]]] = None,
+    now_epoch: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    targets = find_archivable_done_sessions(
+        older_than_hours=older_than_hours,
+        limit=limit,
+        caller_cid=caller_cid,
+        brain_root=brain_root,
+        config_root=config_root,
+        anchor_root=anchor_root,
+        conversations=conversations,
+        now_epoch=now_epoch,
+    )
+    return _archive_targets_parallel(targets, dry_run=dry_run)
 
 
 def list_recent_conversations(
@@ -1334,6 +1482,7 @@ def audit_sessions(
                     active_cids=active_cids,
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
+                    inspect_fn=inspect_transcript,
                 )
                 if (eff_tip_ts > 0 or tip_ts <= 0) and ts_info.last_user_epoch <= (eff_tip_ts + 10.0):
                     stats["superseded_skipped"] += 1
@@ -1353,7 +1502,7 @@ def audit_sessions(
 
         pid = str(meta.get("projectId") or "")
         proj_name, ws_path = projects_map.get(pid, (pid[:8] if pid else "global", ""))
-        item = classify_leaf_session(conv, ts_info, anchor_store, proj_name, ws_path)
+        item = classify_leaf_session(conv, ts_info, anchor_store, proj_name, ws_path, now_epoch=now)
         items.append(item)
 
     conflicts_map = rg.annotate_worktree_conflicts(
@@ -1570,6 +1719,8 @@ def format_markdown_report(
 
     stalled_cnt = sum(1 for it in items if getattr(it, "stalled_loop", False) is True)
     stalled_summary = f" | **Stalled Loop (`STALLED_LOOP`)**: {stalled_cnt}" if stalled_cnt > 0 else ""
+    stale_running_cnt = sum(1 for it in items if getattr(it, "stale_running", False) is True)
+    stale_running_summary = f" | **Stale Running**: {stale_running_cnt}" if stale_running_cnt > 0 else ""
     lines = [
         f"### Session Radar ({elapsed_ms:.0f} ms | listed={stats['listed']}, superseded={stats['superseded_skipped']}, leaves={len(items)})",
         (
@@ -1579,6 +1730,7 @@ def format_markdown_report(
             f"**Running**: {counts.get('RUNNING', 0)} | "
             f"**Done**: {counts.get('DONE', 0)}"
             f"{stalled_summary}"
+            f"{stale_running_summary}"
         ),
         "",
     ]
@@ -1956,6 +2108,21 @@ def format_mobile_resume_results(
     return _enforce_mobile_line_cap(lines, max_lines)
 
 
+def filter_projects(items: List[SessionAuditItem], projects: List[str]) -> List[SessionAuditItem]:
+    if not projects:
+        return items
+    names = {name.casefold() for name in projects}
+    matched: List[SessionAuditItem] = []
+    for item in items:
+        proj_name = (item.project_name or "").casefold()
+        # 去除結尾斜線避免 /repo/proj/ 的 basename 變空字串而漏配
+        ws_stripped = (item.workspace_path or "").rstrip("/\\")
+        ws_base = os.path.basename(ws_stripped).casefold() if ws_stripped else ""
+        if proj_name in names or (ws_base and ws_base in names):
+            matched.append(item)
+    return matched
+
+
 def select_targets(
     items: List[SessionAuditItem],
     cid_filters: List[str],
@@ -1963,6 +2130,9 @@ def select_targets(
     min_age_minutes: float = 0.0,
     now_epoch: Optional[float] = None,
 ) -> List[SessionAuditItem]:
+    # 非有限值或秒數溢位不可繞過批次冷卻防護。
+    if not math.isfinite(min_age_minutes) or min_age_minutes < 0 or not math.isfinite(min_age_minutes * 60):
+        return []
     if cid_filters:
         prefixes = [c.strip().lower() for c in cid_filters if c.strip()]
         non_running = [it for it in items if it.category != "RUNNING"]
@@ -1994,21 +2164,29 @@ def select_targets(
         )
     if min_age_minutes > 0:
         # 未知時間無法確認冷卻期已過，批次續跑時保守略過，仍可用 --cid 明確指定。
-        cutoff = (time.time() if now_epoch is None else now_epoch) - min_age_minutes * 60
+        now = time.time() if now_epoch is None else now_epoch
+        cutoff = now - min_age_minutes * 60
+        if not math.isfinite(now) or not math.isfinite(cutoff):
+            return []
         selected_bulk = [it for it in selected_bulk if 0 < rs._safe_update_epoch(it) <= cutoff]
     return rs.order_resume_targets(selected_bulk)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    # 停用 argparse 旗標縮寫，避免 --older-than 等縮寫繞過 radar_explain 互斥診斷檢查而被靜默忽略
     parser = argparse.ArgumentParser(
-        description="Sub-second deterministic scanner and parallel resumer for paused Antigravity sessions."
+        allow_abbrev=False,
+        description="Sub-second deterministic scanner and parallel resumer for paused Antigravity sessions.",
     )
     parser.add_argument("--scan", action="store_true", help="Scan and classify active leaf sessions (default).")
     parser.add_argument("--resume", action="store_true", help="Resume matching paused leaf sessions in parallel.")
     parser.add_argument("--archive-superseded", action="store_true", help="Archive all IDLE conversations already superseded by a successor.")
+    parser.add_argument("--archive-done", action="store_true", help="Archive completed IDLE DONE leaf conversations older than --older-than-hours.")
+    parser.add_argument("--older-than-hours", default=None, metavar="HOURS", help="Minimum age in hours for --archive-done (default: 24.0).")
     parser.add_argument("--no-archive-source", action="store_true", help="Do not auto-archive the paused source conversation after --resume.")
     parser.add_argument("--archive-after-stop", default="", help="Internal background worker: archive source CID once IDLE and child exists.")
     parser.add_argument("--verify-child", default="", help="Internal background worker: child CID to verify before archiving source.")
+    parser.add_argument("--project", action="append", default=[], help="Match a project name or workspace basename before --cid (case-insensitive, repeatable).")
     parser.add_argument("--cid", action="append", default=[], help="Target specific conversation ID or prefix (repeatable).")
     parser.add_argument(
         "--min-age-minutes", type=float, default=0.0,
@@ -2044,14 +2222,48 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--explain", default=None, metavar="CID", help="Read-only deterministic rule trace for a conversation ID or prefix.")
     parser.add_argument("--tree", action="store_true", help="Read-only ASCII/Markdown DAG lineage forest visualizer.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
-    # 依序串聯 --stats-days、--max-retries、--watch/--max-iterations 與 --explain 負號參數正規化，確保 -inf/-1/-badcid 不被 argparse 誤攔為短旗標
+    # 依序串聯 --stats-days、--max-retries、--watch/--max-iterations、--explain 與 --older-than-hours 負號參數正規化
     norm_argv = rt.normalize_cli_argv(argv)
     norm_argv = rw.normalize_watch_argv(rcb.normalize_max_retries_argv(norm_argv, norm_argv))
     norm_argv = rx.normalize_explain_argv(norm_argv)
+    norm_argv = _normalize_older_than_hours_argv(
+        norm_argv,
+        (set(rt._VALUE_TAKING_FLAGS) | {"--stats-days"}) - {"--older-than-hours", "--min-age-minutes"},
+    )
     args = parser.parse_args(norm_argv)
 
-    if not math.isfinite(args.min_age_minutes) or args.min_age_minutes < 0:
-        parser.error("--min-age-minutes must be finite and non-negative.")
+    if not math.isfinite(args.min_age_minutes) or args.min_age_minutes < 0 or not math.isfinite(args.min_age_minutes * 60):
+        err_detail = "--min-age-minutes must be finite, non-negative, and not overflow seconds."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    if args.project:
+        # 排除全域狀態快照與非掃描／續跑模式，避免子集覆寫全域基準或被靜默忽略
+        if (
+            args.archive_superseded
+            or args.archive_after_stop
+            or args.stats
+            or args.since_last
+            or args.watch is not None
+            or args.explain is not None
+            or args.tree
+        ):
+            err_detail = "--project only applies to --scan and --resume."
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
+        if any(not name.strip() or _MOBILE_CONTROL_RE.search(name) for name in args.project):
+            err_detail = "--project requires a non-empty name without control characters."
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
 
     if not math.isfinite(args.max_age_hours):
         err_detail = "--max-age-hours must be a finite number."
@@ -2063,6 +2275,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         stats_days = rt.parse_stats_days(args.stats_days)
+        older_than_hours_val = (
+            DEFAULT_ARCHIVE_DONE_OLDER_THAN_HOURS
+            if args.older_than_hours is None
+            else parse_older_than_hours(args.older_than_hours)
+        )
         schedule_cfg = rs.parse_schedule_config(
             max_resume=args.max_resume,
             max_workers=args.max_workers,
@@ -2077,10 +2294,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
         return 2
 
+    if args.older_than_hours is not None and not args.archive_done:
+        err_detail = "--older-than-hours can only be used with --archive-done."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
+    if args.archive_done and (args.resume or args.archive_superseded or args.archive_after_stop or args.cid):
+        err_detail = "--archive-done cannot be combined with --resume, --archive-superseded, --archive-after-stop, or --cid."
+        if args.json:
+            print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+        return 2
+
     if args.stats:
         if (
             args.resume
             or args.archive_superseded
+            or args.archive_done
             or args.archive_after_stop
             or args.watch is not None
             or args.since_last
@@ -2089,7 +2323,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ):
             err_detail = (
                 "--stats cannot be combined with --resume, --archive-superseded, "
-                "--archive-after-stop, --watch, --since-last, --explain, or --tree."
+                "--archive-done, --archive-after-stop, --watch, --since-last, --explain, or --tree."
             )
             if args.json:
                 print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
@@ -2103,7 +2337,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         raw_watch=args.watch,
         raw_max_iterations=args.max_iterations,
         resume=args.resume,
-        archive_superseded=args.archive_superseded,
+        archive_superseded=args.archive_superseded or args.archive_done,
         archive_after_stop=bool(args.archive_after_stop),
     )
     if watch_err:
@@ -2127,6 +2361,49 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
+
+    if args.archive_done:
+        try:
+            archived = archive_done_sessions(
+                older_than_hours=older_than_hours_val,
+                limit=max(args.limit, 200),
+                dry_run=args.dry_run,
+            )
+        except LoopbackRpcError as exc:
+            err_payload = {"ok": False, "error_code": exc.code, "detail": exc.detail}
+            if args.json:
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
+            return 3
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # 任一目標封存失敗即須回報 ok=False 與非零結束碼，避免自動化誤判全部成功
+        all_ok = all(r.get("ok") for r in archived)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": all_ok,
+                        "elapsed_ms": round(elapsed_ms, 1),
+                        "older_than_hours": older_than_hours_val,
+                        "count": len(archived),
+                        "archived": archived,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            tag = "DRY-RUN " if args.dry_run else ""
+            ok_cnt = sum(1 for r in archived if r.get("ok"))
+            print(
+                f"### {tag}Archived {ok_cnt}/{len(archived)} Completed DONE Leaf Session(s) "
+                f"(older than {older_than_hours_val:g}h | {elapsed_ms:.0f} ms)"
+            )
+            for r in archived:
+                status = "OK" if r.get("ok") else f"ERR:{r.get('error')}"
+                print(f"- `{r['cid'][:8]}` [{status}] {r['title'][:52]} ({r['reason']})")
+        return 0 if all_ok else 1
 
     if args.archive_superseded:
         try:
@@ -2208,7 +2485,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     running_subagents: List[SessionAuditItem] = []
     try:
-        items, stats = audit_sessions(
+        all_items, stats = audit_sessions(
             limit=args.limit,
             max_age_hours=args.max_age_hours,
             max_retries=max_retries_val,
@@ -2222,16 +2499,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"ERROR [{exc.code}]: {exc.detail}", file=sys.stderr)
         return 3
 
-    for it in items:
+    # 先對完整稽核集合標註斷路器狀態，再篩選專案並保留完整集合供 worktree 碰撞檢查。
+    for it in all_items:
         if isinstance(it, SessionAuditItem):
             it.stalled_loop = rcb.is_stalled_loop(it, max_retries=max_retries_val)
-
+    items = filter_projects(all_items, args.project)
+    # 手機指令須保留專案範圍，否則複製續跑指令會誤派發到其他專案。
+    mobile_cmd = DEFAULT_MOBILE_SCRIPT_CMD + "".join(
+        f" --project={shlex.quote(name)}" for name in args.project
+    )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if args.enrich or args.with_reviewlatch:
         re_enrich.enrich_sessions(
             items,
             anchor_root=os.path.expanduser("~/.antigravity-anchors"),
             with_reviewlatch=args.with_reviewlatch,
+            peer_items=all_items,
         )
 
     if args.export_svg:
@@ -2242,7 +2525,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             svg_f.write(re_enrich.render_fleet_svg(items, stats, elapsed_ms))
 
     conflicts_fallback = rg.annotate_worktree_conflicts(
-        items + running_subagents,
+        all_items + running_subagents,
         auto_resumable_states=AUTO_RESUMABLE_STATES,
     )
 
@@ -2252,7 +2535,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             items,
             stats,
             elapsed_ms,
-            script_cmd=DEFAULT_MOBILE_SCRIPT_CMD,
+            script_cmd=mobile_cmd,
             limit=args.limit,
             max_age_hours=args.max_age_hours,
             max_retries=max_retries_val,
@@ -2321,6 +2604,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     items,
                     stats,
                     elapsed_ms,
+                    script_cmd=mobile_cmd,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                     max_retries=max_retries_val,
@@ -2334,6 +2618,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 items,
                 stats,
                 elapsed_ms,
+                script_cmd=mobile_cmd,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
                 max_retries=max_retries_val,
@@ -2380,7 +2665,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         allow_stalled_loop=args.allow_stalled_loop,
     )
     targets, skipped_collisions = rg.detect_worktree_collisions(
-        items + running_subagents,
+        all_items + running_subagents,
         budget_targets,
         explicit_cid_mode=has_explicit_cid,
         allow_collision=args.allow_worktree_collision,
@@ -2407,6 +2692,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     items,
                     stats,
                     elapsed_ms,
+                    script_cmd=mobile_cmd,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                     max_retries=max_retries_val,
@@ -2418,6 +2704,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     items,
                     stats,
                     elapsed_ms,
+                    script_cmd=mobile_cmd,
                     limit=args.limit,
                     max_age_hours=args.max_age_hours,
                     max_retries=max_retries_val,
@@ -2522,7 +2809,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "skipped_reason": "WORKTREE_CHANGED",
                             "reason": "取得派發鎖後來源對話之 worktree 已變更，未持有新目錄鎖故已暫緩",
                         }
-                    if not select_targets([live_item], args.cid, args.include_waiting, args.min_age_minutes):
+                    if not select_targets(filter_projects([live_item], args.project), args.cid, args.include_waiting, args.min_age_minutes):
                         return {
                             "_skipped": True,
                             "cid": live_item.cid,
@@ -2531,7 +2818,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             "workspace_path": live_item.workspace_path,
                             "category": live_item.category,
                             "skipped_reason": "STATE_CHANGED",
-                            "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件",
+                            "reason": f"取得派發鎖後來源對話狀態已變更為 {live_item.category}，不再符合派發條件（含批次冷卻期）",
                         }
                     reval_budget_ok, reval_stalled = rcb.filter_stalled_loops(
                         [live_item],
@@ -2641,6 +2928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 total_ms,
                 skipped=all_skipped,
                 dry_run=args.dry_run,
+                script_cmd=mobile_cmd,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
                 max_retries=max_retries_val,
@@ -2653,6 +2941,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 total_ms,
                 skipped=all_skipped,
                 dry_run=args.dry_run,
+                script_cmd=mobile_cmd,
                 limit=args.limit,
                 max_age_hours=args.max_age_hours,
                 max_retries=max_retries_val,

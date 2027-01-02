@@ -73,6 +73,7 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--model",
         "--limit",
         "--max-age-hours",
+        "--min-age-minutes",
         "--max-resume",
         "--max-workers",
         "--stagger-ms",
@@ -82,6 +83,7 @@ _OTHER_VALUE_FLAGS = frozenset(
         "--watch",
         "--max-iterations",
         "--stats-days",
+        "--older-than-hours",
         "--explain",
     }
 )
