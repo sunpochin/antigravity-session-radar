@@ -31,6 +31,80 @@ def _write_transcript(brain_root: str, cid: str, events: list) -> None:
 
 
 class ResumePausedTests(unittest.TestCase):
+    def test_doctor_install_modes_offline(self):
+        for mode in ("plugin", "standalone"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as home, mock.patch.dict(
+                os.environ, {"HOME": home, "PATH": os.defpath}, clear=True
+            ):
+                subprocess.run(["sh", os.path.join(SCRIPT_DIR, "install.sh"), "--" + mode],
+                               check=True, stdout=subprocess.DEVNULL)
+                output = io.StringIO()
+                with mock.patch.object(rp, "audit_sessions") as audit, contextlib.redirect_stdout(output):
+                    self.assertEqual(rp.main(["--doctor", "--json"]), 0)
+                audit.assert_not_called()
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["missing_files"][mode], [])
+                self.assertEqual(report["address"], "unset")
+                self.assertFalse(report["anchor_present"])
+                self.assertFalse(report["csrf_token_set"])
+
+    def test_doctor_address_and_redaction(self):
+        with tempfile.TemporaryDirectory() as home:
+            subprocess.run(["sh", os.path.join(SCRIPT_DIR, "install.sh"), "--standalone"],
+                           env={"HOME": home, "PATH": os.defpath}, check=True, stdout=subprocess.DEVNULL)
+            for address, expected in [("127.0.0.1:80", 0), ("", 0), ("  ", 0), ("example.org", 1),
+                                      ("http://token@example.org", 1), ("[::1]:bad", 1)]:
+                env = {"HOME": home, "ANTIGRAVITY_LS_ADDRESS": address,
+                       "ANTIGRAVITY_CSRF_TOKEN": "synthetic-secret", "COMPACTION_GUARD_ANCHOR_ROOT": home}
+                with self.subTest(address=address), mock.patch.dict(os.environ, env, clear=True):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                        self.assertEqual(rp.main(["--doctor", "--json"]), expected)
+                    self.assertNotIn("synthetic-secret", output.getvalue())
+                    if address.strip():
+                        self.assertNotIn(address, output.getvalue())
+                    report = json.loads(output.getvalue())
+                    self.assertTrue(report["csrf_token_set"])
+                    self.assertTrue(report["anchor_present"])
+                    self.assertEqual(report["address"], "invalid" if expected else ("loopback" if address.strip() else "unset"))
+
+    def test_doctor_rejects_conflicting_or_invalid_options(self):
+        for flags in (["--resume"], ["--watch", "5"], ["--stats"], ["--scan"],
+                      ["--max-age-hours", "nan"], ["--max-age-hours", "72"], ["--tree"]):
+            with self.subTest(flags=flags), mock.patch.object(rp, "doctor") as doctor:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(rp.main(["--doctor", "--json", *flags]), 2)
+                self.assertEqual(json.loads(output.getvalue())["error_code"], "INVALID_ARGS")
+                doctor.assert_not_called()
+
+    def test_doctor_fails_incomplete_install(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(
+            os.environ, {"HOME": home, "PATH": os.defpath}, clear=True
+        ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(rp.main(["--doctor", "--json"]), 1)
+            self.assertFalse(json.loads(output.getvalue())["ok"])
+            subprocess.run(["sh", os.path.join(SCRIPT_DIR, "install.sh"), "--standalone"],
+                           check=True, stdout=subprocess.DEVNULL)
+            installed = os.path.join(home, ".gemini", "config", "skills", "resume-paused", "scripts")
+            # install.sh ships every radar_*.py module; the doctor inventory must match.
+            modules = {name for name in os.listdir(installed)
+                       if name.startswith("radar_") and name.endswith(".py")}
+            for name in modules:
+                os.unlink(os.path.join(installed, name))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(rp.main(["--doctor", "--json"]), 1)
+            report = json.loads(output.getvalue())
+            self.assertEqual(set(report["missing_files"]["standalone"]),
+                             {"scripts/" + name for name in modules})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(rp.main(["--doctor"]), 1)
+            self.assertIn("missing", output.getvalue())
+
     def test_loopback_validation_rejects_external_hosts(self) -> None:
         self.assertEqual(rp.validate_loopback_url("localhost:5387"), "http://127.0.0.1:5387")
         self.assertEqual(rp.validate_loopback_url("127.0.0.1:9000"), "http://127.0.0.1:9000")

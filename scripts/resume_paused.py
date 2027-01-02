@@ -2160,12 +2160,63 @@ def select_targets(
     return rs.order_resume_targets(selected_bulk)
 
 
+def doctor(as_json: bool) -> int:
+    root = os.path.expanduser("~/.gemini/config")
+    scripts = ("scripts/resume_paused.py", "scripts/auto_archive_hook.py",
+               "scripts/hook_adapter.py", "scripts/radar_guardrails.py", "scripts/radar_enrich.py",
+               "scripts/radar_circuit_breaker.py", "scripts/radar_rpc.py", "scripts/radar_scheduler.py",
+               "scripts/radar_telemetry.py", "scripts/radar_text_hygiene.py", "scripts/radar_transcript.py",
+               "scripts/radar_watch.py", "scripts/radar_explain.py",
+               "scripts/radar_html.py", "scripts/radar_notify.py")
+    layouts = {
+        "plugin": ("plugins/agy-session-radar", ("plugin.json", "hooks.json", "assets/logo.svg", "skills/resume-paused/SKILL.md")),
+        "standalone": ("skills/resume-paused", ("SKILL.md",)),
+    }
+    missing = {}
+    for mode, (folder, files) in layouts.items():
+        missing[mode] = [name for name in files + scripts
+                         if not os.path.isfile(os.path.join(root, folder, name))]
+
+    # 驗證錯誤可能含有原始網址或憑證，只回報狀態。
+    address = os.getenv("ANTIGRAVITY_LS_ADDRESS")
+    status = "unset"
+    if address and address.strip():
+        try:
+            validate_loopback_url(address)
+            status = "loopback"
+        except (LoopbackRpcError, ValueError):
+            status = "invalid"
+
+    anchor = os.path.expanduser(os.getenv("COMPACTION_GUARD_ANCHOR_ROOT") or "~/.antigravity-anchors")
+    python_ok = sys.version_info >= (3, 9)
+    report = {
+        "ok": python_ok and status != "invalid" and any(not names for names in missing.values()),
+        "python": sys.version.split()[0],
+        "python_ok": python_ok,
+        "missing_files": missing,
+        "anchor_present": os.path.isdir(anchor),
+        "address": status,
+        "csrf_token_set": bool(os.getenv("ANTIGRAVITY_CSRF_TOKEN")),
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("Python", report["python"], "OK" if python_ok else "requires 3.9+")
+        for mode, names in missing.items():
+            print(mode + ":", "missing " + ", ".join(names) if names else "installed")
+        print("Compaction Guard:", "present" if report["anchor_present"] else "warning: optional anchors absent")
+        print("ANTIGRAVITY_LS_ADDRESS:", status)
+        print("ANTIGRAVITY_CSRF_TOKEN set:", report["csrf_token_set"])
+    return 0 if report["ok"] else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     # 停用 argparse 旗標縮寫，避免 --older-than 等縮寫繞過 radar_explain 互斥診斷檢查而被靜默忽略
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
         description="Sub-second deterministic scanner and parallel resumer for paused Antigravity sessions.",
     )
+    parser.add_argument("--doctor", action="store_true", help="Check local installation and RPC settings offline.")
     parser.add_argument("--scan", action="store_true", help="Scan and classify active leaf sessions (default).")
     parser.add_argument("--resume", action="store_true", help="Resume matching paused leaf sessions in parallel.")
     parser.add_argument("--archive-superseded", action="store_true", help="Archive all IDLE conversations already superseded by a successor.")
@@ -2215,6 +2266,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         (set(rt._VALUE_TAKING_FLAGS) | {"--stats-days"}) - {"--older-than-hours"},
     )
     args = parser.parse_args(norm_argv)
+
+    if args.doctor:
+        # 離線診斷不接受其他操作或掃描選項，避免忽略使用者明確指定的旗標。
+        if any(arg not in {"--doctor", "--json"} for arg in norm_argv):
+            err_detail = "--doctor can only be combined with --json."
+            if args.json:
+                print(json.dumps({"ok": False, "error_code": "INVALID_ARGS", "detail": err_detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR [INVALID_ARGS]: {err_detail}", file=sys.stderr)
+            return 2
+        return doctor(args.json)
 
     if args.project:
         # 排除全域狀態快照與非掃描／續跑模式，避免子集覆寫全域基準或被靜默忽略
