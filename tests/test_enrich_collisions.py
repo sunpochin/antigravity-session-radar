@@ -29,14 +29,30 @@ _SYNTH_GIT_ENV: Dict[str, str] = {
     "GIT_AUTHOR_EMAIL": "tester@example.com",
     "GIT_COMMITTER_NAME": "Synthetic Tester",
     "GIT_COMMITTER_EMAIL": "tester@example.com",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
 }
 
 
-def _git(repo_dir: str, *args: str) -> str:
-    """在隔離環境下執行合成測試用 git 命令，避免讀取使用者全域簽章或外部 hooks。"""
-    env = rg.sanitized_git_env(_SYNTH_GIT_ENV)
+def _git(repo_dir: str, *args: str, extra_env: Optional[Dict[str, str]] = None) -> str:
+    """在隔離環境下執行合成測試用 git 命令，阻斷開發者全域 gitconfig、範本目錄與全域 hooksPath。"""
+    merged_env = dict(_SYNTH_GIT_ENV)
+    if extra_env:
+        merged_env.update(extra_env)
+    env = rg.sanitized_git_env(merged_env)
     proc = subprocess.run(
-        ["git", "-C", repo_dir, *args],
+        [
+            "git",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "init.templateDir=",
+            "-c",
+            "commit.gpgsign=false",
+            "-C",
+            repo_dir,
+            *args,
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -400,6 +416,126 @@ class EnrichCrossWorktreeCollisionTests(unittest.TestCase):
                     re_enrich._normalize_remote_url("/Tmp/Synth/Origin.git"),
                     re_enrich._normalize_remote_url("/tmp/synth/origin.git"),
                 )
+
+    def test_distinct_local_bare_repos_scheme_ports_case_sensitive_hosts_and_project_filter(self) -> None:
+        # 1. 協定對應預設埠與非預設埠：ssh:// 僅消去 :22（保留 :443），https:// 僅消去 :443（保留 :8443）
+        self.assertEqual(
+            re_enrich._normalize_remote_url("ssh://git@example.invalid:22/team/repo.git"),
+            re_enrich._normalize_remote_url("ssh://git@example.invalid/team/repo.git"),
+        )
+        self.assertNotEqual(
+            re_enrich._normalize_remote_url("ssh://git@example.invalid:443/team/repo.git"),
+            re_enrich._normalize_remote_url("ssh://git@example.invalid/team/repo.git"),
+        )
+        self.assertEqual(
+            re_enrich._normalize_remote_url("https://github.com:443/Example/Demo.git"),
+            re_enrich._normalize_remote_url("ssh://git@github.com:22/example/demo.git"),
+        )
+
+        # 2. 自建區分大小寫的 Git/SSH 伺服器必須保留路徑大小寫，而已知不區分大小寫主機（如 GitHub）仍折疊對齊
+        self.assertNotEqual(
+            re_enrich._normalize_remote_url("ssh://git@git.example.invalid/Team/Repo.git"),
+            re_enrich._normalize_remote_url("ssh://git@git.example.invalid/team/repo.git"),
+        )
+        self.assertNotEqual(
+            re_enrich._normalize_remote_url("git@git.example.invalid:Team/Repo.git"),
+            re_enrich._normalize_remote_url("git@git.example.invalid:team/repo.git"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            anc = os.path.join(tmp, "anchors")
+            os.makedirs(anc, exist_ok=True)
+
+            # 3. 即使外部環境設有拒絕提交的全域 pre-commit hook，合成倉庫初始化仍須完全隔離成功
+            bad_hooks = os.path.join(tmp, "reject-hooks")
+            os.makedirs(bad_hooks, exist_ok=True)
+            hook_script = os.path.join(bad_hooks, "pre-commit")
+            with open(hook_script, "w", encoding="utf-8") as hf:
+                hf.write("#!/bin/sh\nexit 1\n")
+            os.chmod(hook_script, 0o755)
+            bad_cfg = os.path.join(tmp, "bad-global.gitconfig")
+            with open(bad_cfg, "w", encoding="utf-8") as cf:
+                cf.write(f"[core]\n\thooksPath = {bad_hooks}\n")
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": bad_cfg}, clear=False):
+                hook_safe_repo = os.path.join(tmp, "hook-safe-repo")
+                self.assertTrue(_init_synth_repo(hook_safe_repo))
+
+            # 4. 本機裸倉 origin 與 origin.git 為兩個獨立倉庫，不得誤判為分支碰撞；但指向同一工作樹 /.git 仍須對齊
+            bare_a = os.path.join(tmp, "origin")
+            bare_b = os.path.join(tmp, "origin.git")
+            _git(tmp, "init", "--bare", bare_a)
+            _git(tmp, "init", "--bare", bare_b)
+
+            client_a = os.path.join(tmp, "client-a")
+            client_b = os.path.join(tmp, "client-b")
+            _init_synth_repo(client_a, branch="main", remote_url=bare_a)
+            _init_synth_repo(client_b, branch="main", remote_url=bare_b)
+            _git(client_a, "checkout", "-b", "feat/topic")
+            _git(client_b, "checkout", "-b", "feat/topic")
+
+            item_bare_a = _make_item("syn-local-bare-a", category="RUNNING", workspace_path=client_a)
+            item_bare_b = _make_item("syn-local-bare-b", category="PAUSED_INTERRUPTED", workspace_path=client_b)
+            res_bares = re_enrich.enrich_sessions([item_bare_a, item_bare_b], anchor_root=anc)
+            self.assertNotIn("branch_collision", res_bares["syn-local-bare-a"])
+            self.assertNotIn("branch_collision", res_bares["syn-local-bare-b"])
+
+            # 同一非裸倉庫以 /repo 與 /repo/.git 作為 origin 時，仍須視為同一倉庫並偵測分支碰撞
+            non_bare_src = os.path.join(tmp, "shared-src")
+            _init_synth_repo(non_bare_src, branch="main")
+            clone_plain = os.path.join(tmp, "clone-plain")
+            clone_dotgit = os.path.join(tmp, "clone-dotgit")
+            _init_synth_repo(clone_plain, branch="main", remote_url=non_bare_src)
+            _init_synth_repo(clone_dotgit, branch="main", remote_url=os.path.join(non_bare_src, ".git"))
+            _git(clone_plain, "checkout", "-b", "feat/same-src")
+            _git(clone_dotgit, "checkout", "-b", "feat/same-src")
+            item_plain = _make_item("syn-plain", category="RUNNING", workspace_path=clone_plain)
+            item_dotgit = _make_item("syn-dotgit", category="WAITING_USER", workspace_path=clone_dotgit)
+            res_same_local = re_enrich.enrich_sessions([item_plain, item_dotgit], anchor_root=anc)
+            self.assertTrue(res_same_local["syn-plain"]["branch_collision"])
+            self.assertEqual(res_same_local["syn-plain"]["branch_collision_cids"], ["syn-dotgit"])
+
+            # 5. --project 篩選：碰撞同儕位於被篩選排除的其他專案時仍須標註 PR／分支碰撞，且不得對排除專案呼叫 ReviewLatch
+            proj_alpha_wt = os.path.join(tmp, "alpha-clone")
+            proj_beta_wt = os.path.join(tmp, "beta-clone")
+            _init_synth_repo(proj_alpha_wt, branch="main", remote_url="https://github.com/example/shared.git")
+            _init_synth_repo(proj_beta_wt, branch="main", remote_url="git@github.com:example/shared.git")
+            _git(proj_alpha_wt, "checkout", "-b", "feat/cross-proj")
+            _git(proj_beta_wt, "checkout", "-b", "feat/cross-proj")
+
+            it_alpha = _make_item(
+                "syn-proj-alpha",
+                category="PAUSED_INTERRUPTED",
+                project_id="id-alpha",
+                project_name="alpha-app",
+                workspace_path=proj_alpha_wt,
+                last_user_text="Working on https://github.com/example/shared/pull/77",
+            )
+            it_beta = _make_item(
+                "syn-proj-beta",
+                category="RUNNING",
+                project_id="id-beta",
+                project_name="beta-worker",
+                workspace_path=proj_beta_wt,
+                last_reply_tail="Also touching https://github.com/Example/Shared/pull/077",
+            )
+            all_sessions = [it_alpha, it_beta]
+            filtered_sessions = rp.filter_projects(all_sessions, ["alpha-app"])
+            self.assertEqual([x.cid for x in filtered_sessions], ["syn-proj-alpha"])
+
+            with mock.patch.object(re_enrich, "_probe_reviewlatch", return_value={"pr_number": 77, "pr_ready": False}) as rl_mock:
+                res_filtered = re_enrich.enrich_sessions(
+                    filtered_sessions,
+                    anchor_root=anc,
+                    with_reviewlatch=True,
+                    peer_items=all_sessions,
+                )
+            # ReviewLatch 僅對篩選後的 alpha-app 呼叫 1 次，但跨專案同儕 syn-proj-beta 的 PR 與分支碰撞皆完整保留
+            self.assertEqual(rl_mock.call_count, 1)
+            self.assertEqual(list(res_filtered.keys()), ["syn-proj-alpha"])
+            self.assertTrue(res_filtered["syn-proj-alpha"]["pr_collision"])
+            self.assertEqual(res_filtered["syn-proj-alpha"]["pr_collision_cids"], ["syn-proj-beta"])
+            self.assertTrue(res_filtered["syn-proj-alpha"]["branch_collision"])
+            self.assertEqual(res_filtered["syn-proj-alpha"]["branch_collision_cids"], ["syn-proj-beta"])
 
 
 if __name__ == "__main__":

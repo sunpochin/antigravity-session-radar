@@ -23,6 +23,24 @@ import radar_guardrails as rg
 MAX_STATE_FILE_BYTES = 32 * 1024
 CONTEXT_CLIFF_TOKENS = 260000
 _NON_COLLIDING_BRANCHES = frozenset({"", "main", "master", "staging", "develop", "head", "detached", "(detached)"})
+_DEFAULT_SCHEME_PORTS: Dict[str, int] = {
+    "http": 80,
+    "https": 443,
+    "ssh": 22,
+    "git+ssh": 22,
+    "sftp": 22,
+    "git": 9418,
+}
+# 僅對已知倉庫路徑不區分大小寫的託管主機折疊路徑大小寫，避免在區分大小寫的自建 Git/SSH 伺服器誤併不同倉庫
+_CASE_INSENSITIVE_GIT_HOSTS = frozenset({
+    "github.com",
+    "ssh.github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "dev.azure.com",
+    "ssh.dev.azure.com",
+})
 
 _GITHUB_PR_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]*)/([A-Za-z0-9][A-Za-z0-9_.-]*)/pull/(\d+)"
@@ -56,7 +74,7 @@ def _fold_local_scope(path_key: str) -> str:
 
 
 def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
-    """正規化 Git remote URL（消除協定、內嵌憑證、預設埠、尾隨 .git 與大小寫差異），損壞 URL 回傳空字串以平順降級。"""
+    """正規化 Git remote URL（依協定消除預設埠、移除內嵌憑證、保留本機裸倉 .git 區別與自建主機路徑大小寫），損壞 URL 回傳空字串。"""
     raw = (raw_url or "").strip()
     if not raw or "\x00" in raw:
         return ""
@@ -69,7 +87,8 @@ def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
             key = rg.normalize_worktree_key(local_cand).rstrip("/")
         except ValueError:
             return ""
-        trimmed = key[:-5] if key.endswith("/.git") else (key[:-4] if key.endswith(".git") else key)
+        # 僅摺疊工作樹內部的 /.git 元資料目錄（如 /repo/.git -> /repo），保留獨立裸倉（如 /repo.git 與 /repo）的目錄身分
+        trimmed = key[:-5] if key.endswith("/.git") else key
         return _fold_local_scope(trimmed)
     host, port, raw_path = "", "", ""
     if "://" in raw:
@@ -78,15 +97,21 @@ def _normalize_remote_url(raw_url: str, workspace_path: str = "") -> str:
             port_val = parsed.port
         except ValueError:
             return ""
+        scheme = (parsed.scheme or "").lower()
         host, raw_path = (parsed.hostname or "").lower(), urllib.parse.unquote(parsed.path or "")
-        port = f":{port_val}" if port_val and port_val not in (22, 80, 443) else ""
+        default_port = _DEFAULT_SCHEME_PORTS.get(scheme)
+        port = f":{port_val}" if port_val and port_val != default_port else ""
     else:
         m = re.match(r"^(?:[^@/\s:]+@)?([A-Za-z0-9.-]{2,}):(.+)$", raw)
         if m:
             host, raw_path = m.group(1).lower(), m.group(2)
     path = re.sub(r"/+", "/", raw_path).strip("/")
-    path = path[:-4] if path.lower().endswith(".git") else path
-    return f"{host}{port}/{path.lower()}" if (host and path) else ""
+    if host in _CASE_INSENSITIVE_GIT_HOSTS:
+        path = path[:-4] if path.lower().endswith(".git") else path
+        path = path.lower()
+    else:
+        path = path[:-4] if path.endswith(".git") else path
+    return f"{host}{port}/{path}" if (host and path) else ""
 
 
 def _probe_git_worktree(workspace_path: str) -> Dict[str, Any]:
@@ -316,10 +341,12 @@ def enrich_sessions(
     *,
     anchor_root: str = "",
     with_reviewlatch: bool = False,
+    peer_items: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     對活躍葉節點執行選配唯讀跨層富化，整合 Git worktree 新鮮度、Compaction Guard 上下文懸崖與漂移偵測、
-    跨 worktree 同目標 PR／功能分支碰撞偵測，以及選配 ReviewLatch PR 狀態查詢；同時依正規化 worktree 路徑快取 git 呼叫。
+    跨 worktree 同目標 PR／功能分支碰撞偵測（可選納入 peer_items 以涵蓋 --project 篩選外的碰撞同儕），
+    以及僅針對所選 items 執行的選配 ReviewLatch PR 狀態查詢；同時依正規化 worktree 路徑快取 git 呼叫。
     """
     anc_dir = os.path.expanduser(anchor_root or "~/.antigravity-anchors")
     git_cache: Dict[str, Dict[str, Any]] = {}
@@ -367,12 +394,44 @@ def enrich_sessions(
         enriched_map[cid] = merged_info
         records.append((it, cid, merged_info, repo_scope))
 
+    collision_records: List[Tuple[Any, str, Dict[str, Any], str]] = list(records)
+    if peer_items is not None:
+        # 納入篩選外的活躍葉節點參與碰撞分組，但不額外執行 ReviewLatch 或 Compaction Guard 讀取
+        seen_cids = {cid.strip().lower() for _, cid, _, _ in records if cid.strip()}
+        for peer in peer_items:
+            peer_cid = str(getattr(peer, "cid", ""))
+            peer_cid_low = peer_cid.strip().lower()
+            if not peer_cid_low or peer_cid_low in seen_cids or str(getattr(peer, "category", "")) == "DONE":
+                continue
+            seen_cids.add(peer_cid_low)
+            peer_ws = str(getattr(peer, "workspace_path", "") or "")
+            peer_wt_key = rg.normalize_worktree_key(peer_ws)
+            if peer_wt_key:
+                if peer_wt_key not in git_cache:
+                    git_cache[peer_wt_key] = _probe_git_worktree(peer_wt_key)
+                peer_git = dict(git_cache[peer_wt_key])
+            else:
+                peer_git = {}
+            peer_git.pop("_git_head_full", None)
+            peer_repo_scope = str(peer_git.pop("_git_repo_scope", "") or "")
+            if not peer_repo_scope:
+                peer_proj = str(getattr(peer, "project_id", "") or "").strip()
+                peer_repo_scope = f"project:{peer_proj}" if peer_proj else ""
+            peer_pr = extract_target_pr(
+                str(getattr(peer, "last_user_text", "") or ""),
+                str(getattr(peer, "last_reply_tail", "") or ""),
+            )
+            peer_info: Dict[str, Any] = dict(peer_git)
+            if peer_pr is not None:
+                peer_info["target_pr"] = peer_pr[0]
+            collision_records.append((peer, peer_cid, peer_info, peer_repo_scope))
+
     # 僅在非 DONE 活躍葉節點間比對跨 worktree 目標 PR 與同倉庫非主幹分支碰撞；以小寫 CID 去重避免同對話大小寫變體自我碰撞
     pr_groups: Dict[str, Dict[str, str]] = {}
     branch_groups: Dict[Tuple[str, str], Dict[str, str]] = {}
     active_by_cid: Dict[str, List[Dict[str, Any]]] = {}
 
-    for it, cid, info, repo_scope in records:
+    for it, cid, info, repo_scope in collision_records:
         cid_low = cid.strip().lower()
         if not cid_low or str(getattr(it, "category", "")) == "DONE":
             continue
